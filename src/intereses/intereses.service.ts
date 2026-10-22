@@ -6,8 +6,10 @@ export type CalculoInteresesOrigen = 'manual' | 'scheduler';
 
 export interface CalculoInteresesDetalleItem {
   id_transaccion: number;
+  id_participante: number;
   descripcion: string | null;
   participante: string;
+  es_titular: boolean;
   interes_generado: number;
   saldo_pendiente: number;
   intereses_a_la_fecha: number;
@@ -23,7 +25,7 @@ export interface CalculoInteresesResult {
 
 type CalculoInteresesDetalleGenerado = Pick<
   CalculoInteresesDetalleItem,
-  'id_transaccion' | 'descripcion' | 'participante' | 'interes_generado'
+  'id_transaccion' | 'id_participante' | 'descripcion' | 'participante' | 'interes_generado'
 >;
 
 type RawCalculoInteresesRow = {
@@ -44,24 +46,139 @@ export class InteresesService {
 
   async calculateDailyIntereses(
     origen: CalculoInteresesOrigen = 'manual',
+    idUsuario: number | null = null,
   ): Promise<CalculoInteresesResult> {
     return this.dataSource.transaction(async (manager) => {
       const calculationSummary = await this.calculateDetalleIntereses(manager);
 
       await this.syncTransaccionesIntereses(manager);
 
-      const detalle = await this.enrichDetalleConSaldos(
+      const detalleConSaldos = await this.enrichDetalleConSaldos(
         manager,
         calculationSummary.detalle,
+      );
+
+      if (idUsuario === null) {
+        return {
+          fecha_calculo: calculationSummary.fecha_calculo,
+          origen,
+          registros_procesados: calculationSummary.registros_procesados,
+          total_intereses_generados: calculationSummary.total_intereses_generados,
+          detalle: detalleConSaldos,
+        };
+      }
+
+      // El calculo se aplica a todos, pero el detalle solo muestra lo que
+      // corresponde al usuario: sus transacciones y las cuotas enviadas a el.
+      const detalle = await this.scopeDetalleAlUsuario(
+        manager,
+        detalleConSaldos,
+        idUsuario,
+      );
+      const totalIntereses = detalle.reduce(
+        (acc, item) => acc + item.interes_generado,
+        0,
       );
 
       return {
         fecha_calculo: calculationSummary.fecha_calculo,
         origen,
-        registros_procesados: calculationSummary.registros_procesados,
-        total_intereses_generados: calculationSummary.total_intereses_generados,
+        registros_procesados: new Set(detalle.map((item) => item.id_transaccion)).size,
+        total_intereses_generados: Math.round(totalIntereses * 100) / 100,
         detalle,
       };
+    });
+  }
+
+  private async scopeDetalleAlUsuario(
+    manager: EntityManager,
+    detalle: CalculoInteresesDetalleItem[],
+    idUsuario: number,
+  ): Promise<CalculoInteresesDetalleItem[]> {
+    if (detalle.length === 0) {
+      return [];
+    }
+
+    const [usuario] = await manager.query(
+      `
+        SELECT COALESCE(NULLIF(TRIM(nombre_completo), ''), username) AS nombre
+        FROM usuarios
+        WHERE id_usuario = $1
+      `,
+      [idUsuario],
+    );
+    const etiquetaTitular = `${usuario?.nombre ?? 'Titular'} (Titular)`;
+
+    const rows = await manager.query(
+      `
+        SELECT
+          dt.id_transaccion,
+          dt.id_participante,
+          MAX(t.id_usuario) AS id_usuario_propietario,
+          BOOL_OR(dt.id_tipo_transaccion = 1) AS es_titular,
+          BOOL_OR(
+            dt.id_usuario_relacionado = $3
+            OR part.id_usuario_relacionado = $3
+            OR part.id_usuario_titular = $3
+          ) AS enviado_al_usuario
+        FROM detalle_transacciones dt
+        INNER JOIN transacciones t
+          ON t.id_transaccion = dt.id_transaccion
+        LEFT JOIN participantes part
+          ON part.id_participante = dt.id_participante
+        INNER JOIN unnest($1::int[], $2::int[]) AS objetivo(id_transaccion, id_participante)
+          ON objetivo.id_transaccion = dt.id_transaccion
+          AND objetivo.id_participante = dt.id_participante
+        GROUP BY dt.id_transaccion, dt.id_participante
+      `,
+      [
+        detalle.map((item) => item.id_transaccion),
+        detalle.map((item) => item.id_participante),
+        idUsuario,
+      ],
+    );
+
+    const infoPorParticipante = new Map<
+      string,
+      { esPropietario: boolean; esTitular: boolean; enviadoAlUsuario: boolean }
+    >(
+      rows.map(
+        (row: {
+          id_transaccion: number;
+          id_participante: number;
+          id_usuario_propietario: number;
+          es_titular: boolean;
+          enviado_al_usuario: boolean | null;
+        }) => [
+          `${Number(row.id_transaccion)}-${Number(row.id_participante)}`,
+          {
+            esPropietario: Number(row.id_usuario_propietario) === idUsuario,
+            esTitular: Boolean(row.es_titular),
+            enviadoAlUsuario: Boolean(row.enviado_al_usuario),
+          },
+        ],
+      ),
+    );
+
+    return detalle.flatMap((item): CalculoInteresesDetalleItem[] => {
+      const info = infoPorParticipante.get(
+        `${item.id_transaccion}-${item.id_participante}`,
+      );
+
+      if (!info) {
+        return [];
+      }
+
+      // Cuotas del titular en sus transacciones o cuotas que otros le enviaron.
+      if ((info.esPropietario && info.esTitular) || info.enviadoAlUsuario) {
+        return [{ ...item, participante: etiquetaTitular, es_titular: true }];
+      }
+
+      if (info.esPropietario) {
+        return [{ ...item, es_titular: false }];
+      }
+
+      return [];
     });
   }
 
@@ -73,37 +190,65 @@ export class InteresesService {
       return [];
     }
 
-    const ids = detalle.map((item) => item.id_transaccion);
+    const idsTransaccion = detalle.map((item) => item.id_transaccion);
+    const idsParticipante = detalle.map((item) => item.id_participante);
     const rows = await manager.query(
       `
         SELECT
-          id_transaccion,
-          COALESCE(saldo_pendiente, 0)::numeric(12, 2) AS saldo_pendiente,
-          COALESCE(intereses, 0)::numeric(12, 2) AS intereses
-        FROM transacciones
-        WHERE id_transaccion = ANY($1::int[])
+          dt.id_transaccion,
+          dt.id_participante,
+          COALESCE(SUM(
+            CASE
+              WHEN UPPER(COALESCE(ec.nombre_estado, '')) <> 'ANULADO'
+              THEN GREATEST(
+                COALESCE(dt.monto, 0)::numeric - COALESCE(dt.monto_pagado, 0)::numeric,
+                0
+              )
+              ELSE 0
+            END
+          ), 0)::numeric(12, 2) AS saldo_pendiente,
+          COALESCE(SUM(COALESCE(dt.interes_pendiente, 0)::numeric), 0)::numeric(12, 2) AS intereses
+        FROM detalle_transacciones dt
+        INNER JOIN unnest($1::int[], $2::int[]) AS objetivo(id_transaccion, id_participante)
+          ON objetivo.id_transaccion = dt.id_transaccion
+          AND objetivo.id_participante = dt.id_participante
+        LEFT JOIN estados_transaccion ec
+          ON ec.id_estado = dt.id_estado
+        GROUP BY dt.id_transaccion, dt.id_participante
       `,
-      [ids],
+      [idsTransaccion, idsParticipante],
     );
 
-    const saldosPorTransaccion = new Map<
-      number,
+    const buildKey = (idTransaccion: number, idParticipante: number) =>
+      `${idTransaccion}-${idParticipante}`;
+    const saldosPorParticipante = new Map<
+      string,
       { saldo_pendiente: number; intereses: number }
     >(
-      rows.map((row: { id_transaccion: number; saldo_pendiente: string; intereses: string }) => [
-        Number(row.id_transaccion),
-        {
-          saldo_pendiente: Number(row.saldo_pendiente),
-          intereses: Number(row.intereses),
-        },
-      ]),
+      rows.map(
+        (row: {
+          id_transaccion: number;
+          id_participante: number;
+          saldo_pendiente: string;
+          intereses: string;
+        }) => [
+          buildKey(Number(row.id_transaccion), Number(row.id_participante)),
+          {
+            saldo_pendiente: Number(row.saldo_pendiente),
+            intereses: Number(row.intereses),
+          },
+        ],
+      ),
     );
 
     return detalle.map((item) => {
-      const saldos = saldosPorTransaccion.get(item.id_transaccion);
+      const saldos = saldosPorParticipante.get(
+        buildKey(item.id_transaccion, item.id_participante),
+      );
 
       return {
         ...item,
+        es_titular: item.participante === 'Titular',
         saldo_pendiente: saldos?.saldo_pendiente ?? 0,
         intereses_a_la_fecha: saldos?.intereses ?? item.interes_generado,
       };
@@ -129,6 +274,7 @@ export class InteresesService {
           SELECT
             dt.id,
             dt.id_transaccion,
+            dt.id_participante,
             t.descripcion,
             CASE
               WHEN dt.id_tipo_transaccion = 1 THEN 'Titular'
@@ -150,6 +296,10 @@ export class InteresesService {
             ON c.id_categoria = t.id_categoria
           INNER JOIN estados_transaccion et
             ON et.id_estado = t.id_estado
+          INNER JOIN estados_transaccion ec
+            ON ec.id_estado = dt.id_estado
+          LEFT JOIN estados_transaccion er
+            ON er.id_estado = t.id_estado_registro
           INNER JOIN metodos_pago mp
             ON mp.id_metodo = dt.id_metodo_pago
           LEFT JOIN participantes part
@@ -157,6 +307,10 @@ export class InteresesService {
           WHERE et.flag = 'T'
             AND UPPER(COALESCE(et.estado, '')) = 'ACTIVO'
             AND UPPER(COALESCE(et.nombre_estado, '')) <> 'ANULADO'
+            AND UPPER(COALESCE(er.nombre_estado, '')) <> 'ANULADO'
+            -- Solo cuotas pendientes: se excluyen las pagadas y las anuladas.
+            AND ec.flag = 'T'
+            AND UPPER(COALESCE(ec.nombre_estado, '')) IN ('PENDIENTE', 'PAGO PARCIAL')
             AND UPPER(COALESCE(c.nombre_categoria, '')) <> 'INGRESOS'
             AND COALESCE(mp.calcula_interes, false) = true
             AND COALESCE(mp.tasa_anual, 0) > 0
@@ -170,6 +324,7 @@ export class InteresesService {
           SELECT
             db.id,
             db.id_transaccion,
+            db.id_participante,
             db.descripcion,
             db.participante,
             CASE
@@ -234,7 +389,7 @@ export class InteresesService {
                 0
               )
             )
-          RETURNING objetivo.id_transaccion, objetivo.descripcion, objetivo.participante, objetivo.interes_generado_total
+          RETURNING objetivo.id_transaccion, objetivo.id_participante, objetivo.descripcion, objetivo.participante, objetivo.interes_generado_total
         )
         SELECT
           p.fecha_calculo::text AS fecha_calculo,
@@ -243,19 +398,21 @@ export class InteresesService {
           (
             SELECT COALESCE(json_agg(json_build_object(
               'id_transaccion', resumen.id_transaccion,
+              'id_participante', resumen.id_participante,
               'descripcion', resumen.descripcion,
               'participante', resumen.participante,
               'interes_generado', resumen.interes_generado_total
-            ) ORDER BY resumen.id_transaccion ASC), '[]'::json)
+            ) ORDER BY resumen.participante ASC, resumen.id_transaccion ASC), '[]'::json)
             FROM (
               SELECT
                 a.id_transaccion,
+                a.id_participante,
                 a.descripcion,
                 a.participante,
                 SUM(a.interes_generado_total)::numeric(12, 2) AS interes_generado_total
               FROM actualizados a
               WHERE a.interes_generado_total > 0
-              GROUP BY a.id_transaccion, a.descripcion, a.participante
+              GROUP BY a.id_transaccion, a.id_participante, a.descripcion, a.participante
             ) resumen
           ) AS detalle
         FROM parametros p
@@ -271,6 +428,7 @@ export class InteresesService {
       total_intereses_generados: Number(summary?.total_intereses_generados ?? 0),
       detalle: (summary?.detalle ?? []).map((item) => ({
         id_transaccion: Number(item.id_transaccion),
+        id_participante: Number(item.id_participante),
         descripcion: item.descripcion,
         participante: item.participante,
         interes_generado: Number(item.interes_generado),

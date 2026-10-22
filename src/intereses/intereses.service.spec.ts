@@ -44,6 +44,11 @@ describe('InteresesService', () => {
     expect(sql).toContain(
       'objetivo.interes_acumulado_objetivo - COALESCE(dt.interes_pagado, 0)::numeric',
     );
+    expect(sql).toContain('ON ec.id_estado = dt.id_estado');
+    expect(sql).toContain(
+      "UPPER(COALESCE(ec.nombre_estado, '')) IN ('PENDIENTE', 'PAGO PARCIAL')",
+    );
+    expect(sql).toContain("UPPER(COALESCE(er.nombre_estado, '')) <> 'ANULADO'");
     expect(params).toEqual(['America/El_Salvador']);
   });
 });
