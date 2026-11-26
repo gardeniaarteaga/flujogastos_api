@@ -118,8 +118,7 @@ export class InteresesService {
           BOOL_OR(dt.id_tipo_transaccion = 1) AS es_titular,
           BOOL_OR(
             dt.id_usuario_relacionado = $3
-            OR part.id_usuario_relacionado = $3
-            OR part.id_usuario_titular = $3
+            OR part.id_usuario_cuenta = $3
           ) AS enviado_al_usuario
         FROM detalle_transacciones dt
         INNER JOIN transacciones t

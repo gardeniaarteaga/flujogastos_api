@@ -103,10 +103,6 @@ export class UsuariosService {
         ...createUsuarioDto,
         cambiar_password: createUsuarioDto.cambiar_password ?? true,
       },
-      undefined,
-      {
-        participantOwnerUserId: idUsuarioActual,
-      },
     );
     return this.toPublicUser(
       savedUsuario,
@@ -276,10 +272,7 @@ export class UsuariosService {
 
       if (shouldSyncLinkedParticipante) {
         if (!participanteVinculado) {
-          participanteVinculado = await this.createLinkedParticipanteForUser(
-            updatedUsuario,
-            currentUserIsAdmin ? idUsuarioActual : updatedUsuario.id_usuario,
-          );
+          participanteVinculado = await this.createLinkedParticipanteForUser(updatedUsuario);
         } else {
           if (updateUsuarioDto.nombre_completo !== undefined) {
             participanteVinculado.nombre_participante = this.resolveParticipantName(
@@ -323,7 +316,7 @@ export class UsuariosService {
 
     await this.dataSource.transaction(async (manager) => {
       await manager.getRepository(Participante).delete([
-        { id_usuario_titular: usuario.id_usuario },
+        { es_titular: true, id_usuario_cuenta: usuario.id_usuario },
         { id_usuario: usuario.id_usuario },
       ]);
       await manager.getRepository(Usuario).remove(usuario);
@@ -349,9 +342,6 @@ export class UsuariosService {
       | 'cambiar_password'
     >,
     nombreParticipante?: string,
-    options?: {
-      participantOwnerUserId?: number;
-    },
   ): Promise<Usuario> {
     const username = createUsuarioDto.username.trim().toLowerCase();
     const nombreCompleto = createUsuarioDto.nombre_completo?.trim() || null;
@@ -382,8 +372,6 @@ export class UsuariosService {
         });
 
         const savedUsuario = await usuariosRepository.save(usuario);
-        const participantOwnerUserId =
-          options?.participantOwnerUserId ?? savedUsuario.id_usuario;
 
         const participante = participantesRepository.create({
           nombre_participante: resolvedNombreParticipante,
@@ -391,9 +379,9 @@ export class UsuariosService {
           celular: this.normalizePhone(createUsuarioDto.celular),
           porcentaje_participacion: '100',
           estado: 'ACTIVO',
-          id_usuario: participantOwnerUserId,
-          id_usuario_titular: savedUsuario.id_usuario,
-          id_usuario_relacionado: null,
+          id_usuario: savedUsuario.id_usuario,
+          id_usuario_cuenta: savedUsuario.id_usuario,
+          es_titular: true,
         });
 
         await participantesRepository.save(participante);
@@ -551,10 +539,7 @@ export class UsuariosService {
     return normalizedValue ? normalizedValue : null;
   }
 
-  private async createLinkedParticipanteForUser(
-    usuario: Usuario,
-    ownerUserId: number,
-  ): Promise<Participante> {
+  private async createLinkedParticipanteForUser(usuario: Usuario): Promise<Participante> {
     const participantesRepository = this.dataSource.getRepository(Participante);
 
     const participante = participantesRepository.create({
@@ -567,9 +552,9 @@ export class UsuariosService {
       celular: usuario.celular ?? null,
       porcentaje_participacion: '100',
       estado: 'ACTIVO',
-      id_usuario: ownerUserId,
-      id_usuario_titular: usuario.id_usuario,
-      id_usuario_relacionado: null,
+      id_usuario: usuario.id_usuario,
+      id_usuario_cuenta: usuario.id_usuario,
+      es_titular: true,
     });
 
     return participantesRepository.save(participante);
@@ -577,7 +562,7 @@ export class UsuariosService {
 
   private async findLinkedParticipanteForUser(idUsuario: number): Promise<Participante | null> {
     return this.dataSource.getRepository(Participante).findOne({
-      where: { id_usuario_titular: idUsuario },
+      where: { es_titular: true, id_usuario_cuenta: idUsuario },
       order: { id_participante: 'ASC' },
     });
   }
@@ -592,18 +577,18 @@ export class UsuariosService {
     }
 
     const participantes = await this.dataSource.getRepository(Participante).find({
-      where: userIds.map((idUsuario) => ({ id_usuario_titular: idUsuario })),
+      where: userIds.map((idUsuario) => ({ es_titular: true, id_usuario_cuenta: idUsuario })),
       order: { id_participante: 'ASC' },
     });
     const phonesByUserId = new Map<number, string | null>();
 
     participantes.forEach((participante) => {
       if (
-        participante.id_usuario_titular !== null &&
-        !phonesByUserId.has(participante.id_usuario_titular)
+        participante.id_usuario_cuenta !== null &&
+        !phonesByUserId.has(participante.id_usuario_cuenta)
       ) {
         phonesByUserId.set(
-          participante.id_usuario_titular,
+          participante.id_usuario_cuenta,
           participante.celular ?? null,
         );
       }

@@ -2,6 +2,8 @@ import { Injectable, OnModuleInit } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 
+import { ensureParticipantesCuentaSchema } from '../participantes/participante-cuenta.util';
+
 @Injectable()
 export class UsuariosSchemaBootstrapService implements OnModuleInit {
   private ensureSchemaPromise: Promise<void> | null = null;
@@ -186,11 +188,14 @@ export class UsuariosSchemaBootstrapService implements OnModuleInit {
       ADD COLUMN IF NOT EXISTS id_usuario_relacionado INTEGER
     `);
 
+    await ensureParticipantesCuentaSchema(this.dataSource);
+
     await this.dataSource.query(`
       UPDATE usuarios AS usuario
       SET celular = participante.celular
       FROM participantes AS participante
-      WHERE participante.id_usuario_titular = usuario.id_usuario
+      WHERE participante.es_titular
+        AND participante.id_usuario_cuenta = usuario.id_usuario
         AND participante.celular IS NOT NULL
         AND BTRIM(participante.celular) <> ''
         AND (usuario.celular IS NULL OR BTRIM(usuario.celular) = '')
@@ -200,7 +205,8 @@ export class UsuariosSchemaBootstrapService implements OnModuleInit {
       UPDATE participantes AS participante
       SET correo_electronico = LOWER(usuario.username)
       FROM usuarios AS usuario
-      WHERE participante.id_usuario_titular = usuario.id_usuario
+      WHERE participante.es_titular
+        AND participante.id_usuario_cuenta = usuario.id_usuario
         AND usuario.username IS NOT NULL
         AND BTRIM(usuario.username) <> ''
         AND (
@@ -211,25 +217,20 @@ export class UsuariosSchemaBootstrapService implements OnModuleInit {
 
     await this.dataSource.query(`
       UPDATE participantes AS participante
-      SET id_usuario_relacionado = usuario.id_usuario
+      SET id_usuario_cuenta = usuario.id_usuario
       FROM usuarios AS usuario
-      WHERE participante.id_usuario_titular IS NULL
+      WHERE NOT participante.es_titular
         AND LOWER(COALESCE(participante.correo_electronico, '')) = LOWER(usuario.username)
         AND COALESCE(usuario.estado, 'ACTIVO') = 'ACTIVO'
         AND (
-          participante.id_usuario_relacionado IS NULL
-          OR participante.id_usuario_relacionado <> usuario.id_usuario
+          participante.id_usuario_cuenta IS NULL
+          OR participante.id_usuario_cuenta <> usuario.id_usuario
         )
     `);
 
     await this.dataSource.query(`
       CREATE INDEX IF NOT EXISTS idx_participantes_id_usuario
       ON participantes (id_usuario, id_participante)
-    `);
-
-    await this.dataSource.query(`
-      CREATE INDEX IF NOT EXISTS idx_participantes_id_usuario_titular
-      ON participantes (id_usuario_titular)
     `);
   }
 }

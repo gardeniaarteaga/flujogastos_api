@@ -29,11 +29,11 @@ export class Participante {
   @Column({ name: 'id_usuario', type: 'int', default: 1 })
   id_usuario!: number;
 
-  @Column({ name: 'id_usuario_titular', type: 'int', nullable: true })
-  id_usuario_titular!: number | null;
+  @Column({ name: 'id_usuario_cuenta', type: 'int', nullable: true })
+  id_usuario_cuenta!: number | null;
 
-  @Column({ name: 'id_usuario_relacionado', type: 'int', nullable: true })
-  id_usuario_relacionado!: number | null;
+  @Column({ name: 'es_titular', type: 'boolean', default: false })
+  es_titular!: boolean;
 
   @CreateDateColumn({ name: 'fecha_creacion', type: 'timestamp' })
   fecha_creacion!: Date;

@@ -6,11 +6,15 @@ import { EntityManager } from "typeorm";
 type RepositoryMock<T = unknown> = {
   find: jest.Mock<Promise<T[]>, [unknown?]>;
   findOne: jest.Mock<Promise<T | null>, [unknown?]>;
+  manager: { getRepository: jest.Mock };
 };
 
 const createRepositoryMock = <T = unknown>(): RepositoryMock<T> => ({
   find: jest.fn().mockResolvedValue([]),
   findOne: jest.fn().mockResolvedValue(null),
+  manager: {
+    getRepository: jest.fn(() => ({ find: jest.fn().mockResolvedValue([]) })),
+  },
 });
 
 describe("TransaccionesService", () => {
@@ -32,7 +36,7 @@ describe("TransaccionesService", () => {
     const manager = {
       create: jest.fn((_entity, value) => value),
       find: jest.fn().mockResolvedValue([
-        { id_participante: 30, id_usuario_relacionado: 99 },
+        { id_participante: 30, id_usuario_cuenta: 99, es_titular: false },
       ]),
       save: jest.fn().mockImplementation(async (_entity, value) => value),
     } as unknown as EntityManager;
@@ -1265,7 +1269,8 @@ describe("TransaccionesService", () => {
     ]);
     participantesRepository.findOne.mockResolvedValue({
       id_participante: 20,
-      id_usuario_titular: 9,
+      id_usuario_cuenta: 9,
+      es_titular: true,
       nombre_participante: "Mi participante titular",
     });
 
@@ -1602,7 +1607,7 @@ describe("TransaccionesService", () => {
       create: jest.fn((_entity, value) => ({ ...value, id: nextId++ })),
       delete: jest.fn().mockResolvedValue({ affected: 1 }),
       find: jest.fn().mockResolvedValue([
-        { id_participante: 31, id_usuario_relacionado: 91 },
+        { id_participante: 31, id_usuario_cuenta: 91, es_titular: false },
       ]),
       save: jest.fn().mockImplementation(async (_entity, value) => value),
     } as unknown as EntityManager;

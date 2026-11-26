@@ -2,6 +2,8 @@ import { Injectable, OnModuleInit } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 
+import { ensureParticipantesCuentaSchema } from '../participantes/participante-cuenta.util';
+
 @Injectable()
 export class TransaccionesSchemaBootstrapService implements OnModuleInit {
   private ensureSchemaPromise: Promise<void> | null = null;
@@ -327,13 +329,16 @@ export class TransaccionesSchemaBootstrapService implements OnModuleInit {
          OR dias_interes IS NULL
     `);
 
+    await ensureParticipantesCuentaSchema(this.dataSource);
+
     await this.dataSource.query(`
       UPDATE detalle_transacciones AS detalle
-      SET id_usuario_relacionado = participante.id_usuario_relacionado
+      SET id_usuario_relacionado = participante.id_usuario_cuenta
       FROM participantes AS participante
       WHERE detalle.id_participante = participante.id_participante
         AND detalle.id_usuario_relacionado IS NULL
-        AND participante.id_usuario_relacionado IS NOT NULL
+        AND NOT participante.es_titular
+        AND participante.id_usuario_cuenta IS NOT NULL
     `);
   }
 }

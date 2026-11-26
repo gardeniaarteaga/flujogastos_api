@@ -7,12 +7,16 @@ import {
 import { InjectDataSource, InjectRepository } from "@nestjs/typeorm";
 import { Brackets, DataSource, EntityManager, In, Repository } from "typeorm";
 
-import { buildVisibleUserIds } from "../common/admin-visibility.util";
+import {
+  buildVisibleUserIds,
+  listAdminUserIds,
+} from "../common/admin-visibility.util";
 import { Categoria } from "../categorias/entities/categoria.entity";
 import { EstadoTransaccion } from "../estados-transaccion/entities/estado-transaccion.entity";
 import { FormaPago } from "../formas-pago/entities/forma-pago.entity";
 import { NotificacionesService } from "../notificaciones/notificaciones.service";
 import { Participante } from "../participantes/entities/participante.entity";
+import { getIdUsuarioRelacionado } from "../participantes/participante-cuenta.util";
 import { Subcategoria } from "../subcategorias/entities/subcategoria.entity";
 import { TipoTransaccion } from "../tipo-transaccion/entities/tipo-transaccion.entity";
 import { Usuario } from "../usuarios/entities/usuario.entity";
@@ -182,6 +186,7 @@ export class TransaccionesService {
     createTransaccionDto: CreateTransaccionDto,
     idUsuario: number,
   ): Promise<TransaccionResponse> {
+    await this.ensureNotAdmin(idUsuario);
     const resolvedInput = await this.resolveTransaccionInput(
       createTransaccionDto,
       idUsuario,
@@ -473,6 +478,7 @@ export class TransaccionesService {
     updateTransaccionDto: UpdateTransaccionDto,
     idUsuario: number,
   ): Promise<TransaccionResponse> {
+    await this.ensureNotAdmin(idUsuario);
     const visibleTransaccion = await this.findOwnedTransaccion(id, idUsuario);
     const hasAppliedPayments = this.hasAppliedPayments(
       visibleTransaccion.detalles,
@@ -652,6 +658,7 @@ export class TransaccionesService {
     applyPagosDto: ApplyPagosTransaccionDto,
     idUsuario: number,
   ): Promise<TransaccionResponse> {
+    await this.ensureNotAdmin(idUsuario);
     const visibleTransaccion = await this.findAccessibleTransaccion(
       id,
       idUsuario,
@@ -856,6 +863,7 @@ export class TransaccionesService {
     applyPagosMasivosDto: ApplyPagosMasivosDto,
     idUsuario: number,
   ): Promise<ApplyPagosMasivosResponse> {
+    await this.ensureNotAdmin(idUsuario);
     this.validateApplyPagosMasivosRequest(applyPagosMasivosDto);
 
     const idsDetalle = applyPagosMasivosDto.ids_detalle ?? [];
@@ -1387,7 +1395,7 @@ export class TransaccionesService {
     const participantesRelacionadosMap = new Map(
       participantesRelacionados.map((participante) => [
         participante.id_participante,
-        participante.id_usuario_relacionado ?? null,
+        getIdUsuarioRelacionado(participante),
       ]),
     );
     const fechaInicioInteres =
@@ -1690,7 +1698,7 @@ export class TransaccionesService {
         : Promise.resolve([]),
       shouldResolveViewerTitularParticipante
         ? this.participantesRepository.findOne({
-            where: { id_usuario_titular: idUsuario },
+            where: { es_titular: true, id_usuario_cuenta: idUsuario },
           })
         : Promise.resolve(null),
     ]);
@@ -2198,9 +2206,7 @@ export class TransaccionesService {
 
     if (
       participantes.some(
-        (participante) =>
-          participante.id_usuario_titular === idUsuario ||
-          participante.id_usuario_relacionado === idUsuario,
+        (participante) => participante.id_usuario_cuenta === idUsuario,
       )
     ) {
       throw new BadRequestException(
@@ -2822,9 +2828,10 @@ export class TransaccionesService {
       })
       .andWhere(
         new Brackets((queryBuilder) => {
-          queryBuilder.where("participante.id_usuario_titular = :idUsuario", {
-            idUsuario,
-          });
+          queryBuilder.where(
+            "participante.es_titular = TRUE AND participante.id_usuario_cuenta = :idUsuario",
+            { idUsuario },
+          );
 
           queryBuilder.orWhere(
             new Brackets((ownedQueryBuilder) => {
@@ -2853,7 +2860,7 @@ export class TransaccionesService {
       )
       .orderBy(
         `CASE
-          WHEN participante.id_usuario_titular = :idUsuario THEN 0
+          WHEN participante.es_titular = TRUE AND participante.id_usuario_cuenta = :idUsuario THEN 0
           WHEN LOWER(participante.nombre_participante) = LOWER(:usernameTitular) THEN 1
           ${nombreCompletoTitular ? "WHEN LOWER(participante.nombre_participante) = LOWER(:nombreCompletoTitular) THEN 2" : ""}
           ELSE 3
@@ -2874,7 +2881,8 @@ export class TransaccionesService {
 
     const nuevoParticipante = this.participantesRepository.create({
       id_usuario: idUsuario,
-      id_usuario_titular: idUsuario,
+      id_usuario_cuenta: idUsuario,
+      es_titular: true,
       nombre_participante: usernameTitular,
       correo_electronico: usernameTitular.toLowerCase(),
       celular: null,
@@ -2883,6 +2891,16 @@ export class TransaccionesService {
     });
 
     return this.participantesRepository.save(nuevoParticipante);
+  }
+
+  private async ensureNotAdmin(idUsuario: number): Promise<void> {
+    const adminUserIds = await listAdminUserIds(this.transaccionesRepository);
+
+    if (adminUserIds.includes(idUsuario)) {
+      throw new ForbiddenException(
+        "Los usuarios administradores no pueden registrar transacciones",
+      );
+    }
   }
 
   private getVisibleUserIds(idUsuario: number): Promise<number[]> {
@@ -3926,7 +3944,7 @@ export class TransaccionesService {
     const participantesNuevosMap = new Map(
       participantesNuevos.map((participante) => [
         participante.id_participante,
-        participante.id_usuario_relacionado ?? null,
+        getIdUsuarioRelacionado(participante),
       ]),
     );
 

@@ -5,12 +5,13 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { FindOptionsWhere, IsNull, Repository } from 'typeorm';
+import { FindOptionsWhere, Repository } from 'typeorm';
 
 import { isAdminOwned, listAdminUserIds } from '../common/admin-visibility.util';
 import { CreateParticipanteDto } from './dto/create-participante.dto';
 import { UpdateParticipanteDto } from './dto/update-participante.dto';
 import { Participante } from './entities/participante.entity';
+import { getIdUsuarioRelacionado, getIdUsuarioTitular } from './participante-cuenta.util';
 import { Usuario } from '../usuarios/entities/usuario.entity';
 
 type ParticipanteResponse = {
@@ -58,8 +59,8 @@ export class ParticipantesService {
           : String(createParticipanteDto.porcentaje_participacion),
       estado: createParticipanteDto.estado ?? 'ACTIVO',
       id_usuario: idUsuario,
-      id_usuario_titular: null,
-      id_usuario_relacionado: relatedUserId,
+      id_usuario_cuenta: relatedUserId,
+      es_titular: false,
     });
 
     const savedParticipante = await this.participantesRepository.save(participante);
@@ -110,7 +111,7 @@ export class ParticipantesService {
     if (
       !currentUserIsAdmin &&
       isAdminOwned(adminUserIds, participante.id_usuario) &&
-      participante.id_usuario_titular !== idUsuario
+      getIdUsuarioTitular(participante) !== idUsuario
     ) {
       throw new ForbiddenException(
         'Los participantes creados por un administrador no se pueden editar',
@@ -153,16 +154,18 @@ export class ParticipantesService {
       participante.estado = updateParticipanteDto.estado;
     }
 
-    const relatedUserId =
-      participante.id_usuario_titular === null
-        ? await this.resolveRelatedUserId(participante.correo_electronico)
-        : null;
+    const relatedUserId = participante.es_titular
+      ? null
+      : await this.resolveRelatedUserId(participante.correo_electronico);
     await this.ensureNoDuplicateEmailForOwner(
       participante.id_usuario,
       participante.correo_electronico,
       participante.id_participante,
     );
-    participante.id_usuario_relacionado = relatedUserId;
+
+    if (!participante.es_titular) {
+      participante.id_usuario_cuenta = relatedUserId;
+    }
 
     const updatedParticipante = await this.participantesRepository.save(participante);
     return this.toResponse(
@@ -186,7 +189,7 @@ export class ParticipantesService {
     if (
       !currentUserIsAdmin &&
       isAdminOwned(adminUserIds, participante.id_usuario) &&
-      participante.id_usuario_titular !== idUsuario
+      getIdUsuarioTitular(participante) !== idUsuario
     ) {
       throw new ForbiddenException(
         'Los participantes creados por un administrador no se pueden eliminar',
@@ -223,11 +226,12 @@ export class ParticipantesService {
       {
         ...baseWhere,
         id_usuario: idUsuario,
-        id_usuario_titular: IsNull(),
+        es_titular: false,
       },
       {
         ...baseWhere,
-        id_usuario_titular: idUsuario,
+        es_titular: true,
+        id_usuario_cuenta: idUsuario,
       },
     ];
   }
@@ -272,7 +276,7 @@ export class ParticipantesService {
     const participante = await this.participantesRepository.findOne({
       where: [
         { id_participante: id, id_usuario: idUsuario },
-        { id_participante: id, id_usuario_titular: idUsuario },
+        { id_participante: id, es_titular: true, id_usuario_cuenta: idUsuario },
       ],
     });
 
@@ -292,11 +296,10 @@ export class ParticipantesService {
     currentUserRoleId: number | null,
   ): ParticipanteResponse {
     const esPredeterminada =
-      isAdminOwned(adminUserIds, participante.id_usuario) &&
-      participante.id_usuario_titular === null;
+      isAdminOwned(adminUserIds, participante.id_usuario) && !participante.es_titular;
     const currentUserIsAdmin =
       currentUserRoleId === 1 || adminUserIds.includes(idUsuarioActual);
-    const currentUserIsLinked = participante.id_usuario_titular === idUsuarioActual;
+    const currentUserIsLinked = getIdUsuarioTitular(participante) === idUsuarioActual;
     const currentUserOwnsParticipante = participante.id_usuario === idUsuarioActual;
     const isTitular = this.isTitularParticipante(participante, idUsuarioActual);
     const isAdminLinkedParticipante = this.isAdminLinkedParticipante(
@@ -312,8 +315,8 @@ export class ParticipantesService {
     return {
       id_participante: participante.id_participante,
       id_usuario: participante.id_usuario,
-      id_usuario_relacionado: participante.id_usuario_relacionado ?? null,
-      id_usuario_titular: participante.id_usuario_titular ?? null,
+      id_usuario_relacionado: getIdUsuarioRelacionado(participante),
+      id_usuario_titular: getIdUsuarioTitular(participante),
       nombre_participante: participante.nombre_participante,
       correo_electronico: participante.correo_electronico ?? null,
       celular: participante.celular ?? null,
@@ -335,17 +338,15 @@ export class ParticipantesService {
     participante: Participante,
     idUsuarioActual: number,
   ): boolean {
-    return participante.id_usuario_titular === idUsuarioActual;
+    return getIdUsuarioTitular(participante) === idUsuarioActual;
   }
 
   private isAdminLinkedParticipante(
     participante: Participante,
     adminUserIds: number[],
   ): boolean {
-    return (
-      participante.id_usuario_titular !== null &&
-      adminUserIds.includes(participante.id_usuario_titular)
-    );
+    const idUsuarioTitular = getIdUsuarioTitular(participante);
+    return idUsuarioTitular !== null && adminUserIds.includes(idUsuarioTitular);
   }
 
   private getProtectedParticipantReason(
@@ -432,7 +433,9 @@ export class ParticipantesService {
 
     if (normalizedEmails.length === 0) {
       participantes.forEach((participante) => {
-        participante.id_usuario_relacionado = null;
+        if (!participante.es_titular) {
+          participante.id_usuario_cuenta = null;
+        }
       });
       return;
     }
@@ -447,17 +450,18 @@ export class ParticipantesService {
       usuarios.map((usuario) => [usuario.username.trim().toLowerCase(), usuario.id_usuario]),
     );
     const participantesActualizados = participantes.filter((participante) => {
-      const relatedUserId =
-        participante.id_usuario_titular === null
-          ? usuariosByEmail.get(this.normalizeEmail(participante.correo_electronico) ?? '') ??
-            null
-          : null;
-
-      if ((participante.id_usuario_relacionado ?? null) === relatedUserId) {
+      if (participante.es_titular) {
         return false;
       }
 
-      participante.id_usuario_relacionado = relatedUserId;
+      const relatedUserId =
+        usuariosByEmail.get(this.normalizeEmail(participante.correo_electronico) ?? '') ?? null;
+
+      if ((participante.id_usuario_cuenta ?? null) === relatedUserId) {
+        return false;
+      }
+
+      participante.id_usuario_cuenta = relatedUserId;
       return true;
     });
 
