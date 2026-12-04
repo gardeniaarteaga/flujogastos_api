@@ -3522,9 +3522,17 @@ export class TransaccionesService {
       );
     }
 
+    // La forma de pago puede cambiarse aunque existan cuotas pagadas: el cambio
+    // solo se aplica a las cuotas pendientes (ver
+    // updateDetallesPreservingAppliedPayments). Al cambiar de forma de pago la
+    // configuracion de cuotas sin intereses puede ajustarse a la nueva forma.
+    const metodoPagoCambiado =
+      resolvedInput.id_metodo_pago !== existingTransaccion.id_metodo_pago;
+
     if (
+      !metodoPagoCambiado &&
       resolvedInput.cuotas_sin_intereses !==
-      (existingTransaccion.cuotas_sin_intereses === true)
+        (existingTransaccion.cuotas_sin_intereses === true)
     ) {
       throw new BadRequestException(
         "No puedes cambiar la configuracion de cuotas sin intereses de una transaccion que ya tiene cuotas con pagos aplicados",
@@ -3537,12 +3545,6 @@ export class TransaccionesService {
     ) {
       throw new BadRequestException(
         "No puedes cambiar el tipo de una transaccion que ya tiene cuotas con pagos aplicados",
-      );
-    }
-
-    if (resolvedInput.id_metodo_pago !== existingTransaccion.id_metodo_pago) {
-      throw new BadRequestException(
-        "No puedes cambiar la forma de pago de una transaccion que ya tiene cuotas con pagos aplicados",
       );
     }
 
@@ -3824,6 +3826,14 @@ export class TransaccionesService {
         idParticipante,
       );
       const totalCuotasActivas = cuotasEnviadas.length;
+      // Forma de pago que deben tomar las cuotas pendientes del participante.
+      // Las cuotas con pagos aplicados conservan la forma de pago original.
+      const metodoPagoPendientes =
+        idParticipante === titularParticipanteId
+          ? resolvedInput.id_metodo_pago
+          : (resolvedInput.participantes_detalle.find(
+              (detalle) => detalle.id_participante === idParticipante,
+            )?.id_metodo_pago ?? resolvedInput.id_metodo_pago);
 
       for (const [index, detalle] of plan.activeExistingDetalles.entries()) {
         const cuotaEnviada = cuotasEnviadas[index];
@@ -3848,6 +3858,7 @@ export class TransaccionesService {
 
         detalle.monto = this.toNumericString(cuotaEnviada.monto);
         detalle.fecha_programada = cuotaEnviada.fecha_programada;
+        detalle.id_metodo_pago = metodoPagoPendientes;
 
         detalle.fecha_inicio_interes = this.resolveFechaInicioInteresRestante(
           detalle.fecha_ultimo_calculo,
@@ -3911,7 +3922,7 @@ export class TransaccionesService {
           numero_cuota: plan.activeExistingDetalles.length + index + 1,
           total_cuotas: totalCuotasActivas,
           id_tipo_transaccion: detalleBase.id_tipo_transaccion,
-          id_metodo_pago: detalleBase.id_metodo_pago ?? resolvedInput.id_metodo_pago,
+          id_metodo_pago: metodoPagoPendientes,
           id_estado: estadoPendienteId,
         });
         this.applyIngresoPagadoDefaultsToDetalleIfNeeded(
