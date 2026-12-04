@@ -211,7 +211,59 @@ export class FormasPagoService {
       );
     }
 
-    return this.formasPagoRepository.remove(forma);
+    await this.ensureFormaPagoSinUso(forma.id_metodo);
+
+    try {
+      return await this.formasPagoRepository.remove(forma);
+    } catch (error) {
+      // 23503 = violacion de llave foranea (otro registro aun la referencia).
+      if ((error as { code?: string })?.code === '23503') {
+        throw new BadRequestException(
+          'No se puede eliminar la forma de pago porque todavia esta en uso por otros registros',
+        );
+      }
+
+      throw error;
+    }
+  }
+
+  private async ensureFormaPagoSinUso(idMetodo: number): Promise<void> {
+    const [transaccionesRow] = await this.formasPagoRepository.query(
+      'SELECT COUNT(*)::int AS total FROM transacciones WHERE id_metodo_pago = $1',
+      [idMetodo],
+    );
+    const [cuotasRow] = await this.formasPagoRepository.query(
+      `SELECT
+         COUNT(*)::int AS total,
+         COUNT(*) FILTER (
+           WHERE COALESCE(monto_pagado, 0) + COALESCE(interes_pagado, 0) > 0
+         )::int AS pagadas
+       FROM detalle_transacciones
+       WHERE id_metodo_pago = $1`,
+      [idMetodo],
+    );
+    const totalTransacciones = Number(transaccionesRow?.total ?? 0);
+    const totalCuotas = Number(cuotasRow?.total ?? 0);
+    const cuotasPagadas = Number(cuotasRow?.pagadas ?? 0);
+
+    if (totalTransacciones === 0 && totalCuotas === 0) {
+      return;
+    }
+
+    const partes: string[] = [];
+    if (totalTransacciones > 0) {
+      partes.push(`${totalTransacciones} transaccion(es)`);
+    }
+    if (totalCuotas > 0) {
+      partes.push(
+        `${totalCuotas} cuota(s)${cuotasPagadas > 0 ? `, de las cuales ${cuotasPagadas} ya tienen pagos` : ''}`,
+      );
+    }
+
+    throw new BadRequestException(
+      `No se puede eliminar la forma de pago porque esta en uso por ${partes.join(' y ')}. ` +
+        'Cambia la forma de pago de esas transacciones (eligiendo "Todas las cuotas" si tienen cuotas pagadas) o desactivala.',
+    );
   }
 
   private async resolveEntidadFinanciera(
