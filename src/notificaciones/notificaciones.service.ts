@@ -7,6 +7,7 @@ import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, In, Repository } from 'typeorm';
 
 import { Participante } from '../participantes/entities/participante.entity';
+import { Usuario } from '../usuarios/entities/usuario.entity';
 import { Notificacion } from './entities/notificacion.entity';
 
 const NOTIFICACION_TIPO_PAGO_ASIGNADO = 'PAGO_ASIGNADO';
@@ -37,10 +38,13 @@ type PagoAsignadoNotificationInput = {
   idTransaccion: number;
   descripcion: string | null;
   fecha: string;
+  pagoVariable?: boolean;
   detalles: Array<{
+    id?: number;
     id_participante: number;
     id_usuario_relacionado: number | null;
     monto: string | number;
+    numero_cuota?: number;
   }>;
 };
 
@@ -240,48 +244,58 @@ export class NotificacionesService implements OnModuleInit {
       return;
     }
 
-    const participantes = await manager.find(Participante, {
-      where: {
-        id_participante: In(
-          Array.from(new Set(detallesRelacionados.map((detalle) => detalle.id_participante))),
-        ),
-      },
-    });
-    const participantesMap = new Map(
-      participantes.map((participante) => [
-        participante.id_participante,
-        participante.nombre_participante,
-      ]),
-    );
-    const detallesByUser = new Map<
-      number,
-      {
-        montoCentavos: number;
-        participantes: Set<string>;
-      }
-    >();
+    const montoCentavosByUser = new Map<number, number>();
 
-    for (const detalle of detallesRelacionados) {
-      const idUsuarioDestino = detalle.id_usuario_relacionado!;
-      const currentEntry = detallesByUser.get(idUsuarioDestino) ?? {
-        montoCentavos: 0,
-        participantes: new Set<string>(),
-      };
-      const participanteNombre = participantesMap.get(detalle.id_participante)?.trim();
+    if (input.pagoVariable) {
+      // En pagos variables solo se notifica la ultima cuota definida (> 0)
+      // de cada usuario, no el acumulado de todas sus cuotas.
+      const ultimaCuotaByUser = new Map<
+        number,
+        (typeof detallesRelacionados)[number]
+      >();
 
-      currentEntry.montoCentavos += this.toCents(Number(detalle.monto));
+      for (const detalle of detallesRelacionados) {
+        if (this.toCents(Number(detalle.monto)) <= 0) {
+          continue;
+        }
 
-      if (participanteNombre) {
-        currentEntry.participantes.add(participanteNombre);
+        const idUsuarioDestino = detalle.id_usuario_relacionado!;
+        const actual = ultimaCuotaByUser.get(idUsuarioDestino);
+
+        if (!actual || this.compareCuotas(detalle, actual) > 0) {
+          ultimaCuotaByUser.set(idUsuarioDestino, detalle);
+        }
       }
 
-      detallesByUser.set(idUsuarioDestino, currentEntry);
+      for (const [idUsuarioDestino, detalle] of ultimaCuotaByUser) {
+        montoCentavosByUser.set(
+          idUsuarioDestino,
+          this.toCents(Number(detalle.monto)),
+        );
+      }
+    } else {
+      for (const detalle of detallesRelacionados) {
+        const idUsuarioDestino = detalle.id_usuario_relacionado!;
+        montoCentavosByUser.set(
+          idUsuarioDestino,
+          (montoCentavosByUser.get(idUsuarioDestino) ?? 0) +
+            this.toCents(Number(detalle.monto)),
+        );
+      }
     }
 
+    if (montoCentavosByUser.size === 0) {
+      return;
+    }
+
+    const nombreUsuarioOrigen = await this.resolveNombreUsuario(
+      manager,
+      input.idUsuarioOrigen,
+    );
     const referenciaTransaccion =
       input.descripcion?.trim() || `transaccion del ${input.fecha}`;
-    const notifications = Array.from(detallesByUser.entries()).map(
-      ([idUsuarioDestino, detail]) =>
+    const notifications = Array.from(montoCentavosByUser.entries()).map(
+      ([idUsuarioDestino, montoCentavos]) =>
         manager.create(Notificacion, {
           id_usuario_destino: idUsuarioDestino,
           id_usuario_origen: input.idUsuarioOrigen,
@@ -290,8 +304,8 @@ export class NotificacionesService implements OnModuleInit {
           titulo: 'Pago asignado',
           mensaje: this.buildPagoAsignadoMessage(
             referenciaTransaccion,
-            detail.participantes,
-            detail.montoCentavos,
+            nombreUsuarioOrigen,
+            montoCentavos,
           ),
           leida: false,
           fecha_leida: null,
@@ -299,6 +313,30 @@ export class NotificacionesService implements OnModuleInit {
     );
 
     await manager.save(Notificacion, notifications);
+  }
+
+  private compareCuotas(
+    a: { id?: number; numero_cuota?: number },
+    b: { id?: number; numero_cuota?: number },
+  ): number {
+    const cuotaDiff = (a.numero_cuota ?? 0) - (b.numero_cuota ?? 0);
+
+    if (cuotaDiff !== 0) {
+      return cuotaDiff;
+    }
+
+    return (a.id ?? 0) - (b.id ?? 0);
+  }
+
+  private async resolveNombreUsuario(
+    manager: EntityManager,
+    idUsuario: number,
+  ): Promise<string> {
+    const usuario = await manager.findOne(Usuario, {
+      where: { id_usuario: idUsuario },
+    });
+
+    return usuario?.nombre_completo?.trim() || usuario?.username || 'Alguien';
   }
 
   async createCobroIngresadoNotifications(
@@ -454,16 +492,12 @@ export class NotificacionesService implements OnModuleInit {
 
   private buildPagoAsignadoMessage(
     referenciaTransaccion: string,
-    participantes: Set<string>,
+    nombreUsuarioOrigen: string,
     montoCentavos: number,
   ): string {
     const monto = this.centsToAmount(montoCentavos).toFixed(2);
-    const participantesTexto =
-      participantes.size > 0
-        ? ` para ${Array.from(participantes).join(', ')}`
-        : '';
 
-    return `Se te asigno un pago de $${monto}${participantesTexto} en ${referenciaTransaccion}.`;
+    return `${nombreUsuarioOrigen} te asigno un pago de $${monto} de ${referenciaTransaccion}.`;
   }
 
   private buildCobroIngresadoMessage(

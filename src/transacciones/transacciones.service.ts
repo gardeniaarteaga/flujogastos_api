@@ -277,6 +277,7 @@ export class TransaccionesService {
       idTransaccion,
       descripcion: resolvedInput.descripcion,
       fecha: resolvedInput.fecha,
+      pagoVariable: resolvedInput.pago_variable,
       detalles: detallesGuardados,
     });
 
@@ -632,6 +633,7 @@ export class TransaccionesService {
       idTransaccion: id,
       descripcion: resolvedInput.descripcion,
       fecha: resolvedInput.fecha,
+      pagoVariable: resolvedInput.pago_variable,
       detalles: detallesGuardados,
     });
 

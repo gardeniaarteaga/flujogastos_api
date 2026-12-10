@@ -9,6 +9,8 @@ import { Participante } from '../participantes/entities/participante.entity';
 import { Subcategoria } from '../subcategorias/entities/subcategoria.entity';
 import { TipoTransaccion } from '../tipo-transaccion/entities/tipo-transaccion.entity';
 import { Usuario } from '../usuarios/entities/usuario.entity';
+import { CierreAnualController } from './cierre-anual/cierre-anual.controller';
+import { CierreAnualService } from './cierre-anual/cierre-anual.service';
 import { DetalleTransaccion } from './entities/detalle-transaccion.entity';
 import { Transaccion } from './entities/transaccion.entity';
 import { TransaccionesController } from './transacciones.controller';
@@ -30,7 +32,7 @@ import { TransaccionesService } from './transacciones.service';
       Usuario,
     ]),
   ],
-  controllers: [TransaccionesController],
-  providers: [TransaccionesService, TransaccionesSchemaBootstrapService],
+  controllers: [TransaccionesController, CierreAnualController],
+  providers: [TransaccionesService, TransaccionesSchemaBootstrapService, CierreAnualService],
 })
 export class TransaccionesModule {}
