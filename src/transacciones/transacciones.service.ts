@@ -59,6 +59,7 @@ type TransaccionDetalleResponse = {
   id_estado: number;
   nombre_estado: string | null;
   id_referencia_banco: string | null;
+  nota: string | null;
   fecha_creacion: Date;
   es_titular: boolean;
 };
@@ -83,6 +84,7 @@ type ResolvedDetalleInput = {
   cuotas: ResolvedCuotaInput[];
   id_metodo_pago?: number;
   primera_cuota_pagada: boolean;
+  nota: string | null;
 };
 
 type TransaccionResponse = {
@@ -1155,6 +1157,10 @@ export class TransaccionesService {
                 detalle.cuotas?.length ?? detalle.cantidad_cuotas ?? 1,
               id_metodo_pago: detalle.id_metodo_pago,
               primera_cuota_pagada: detalle.primera_cuota_pagada ?? false,
+              nota:
+                detalle.nota !== undefined
+                  ? this.normalizeDescripcion(detalle.nota)
+                  : (participantesExistentesMap.get(detalle.id_participante)?.nota ?? null),
             }),
           );
     const montoTitular =
@@ -1441,6 +1447,7 @@ export class TransaccionesService {
           fechaInicioInteres,
           detalle.porcentaje,
           resolvedInput.cuotas_sin_intereses,
+          detalle.nota,
         ),
       ),
     ];
@@ -1850,6 +1857,11 @@ export class TransaccionesService {
           id_estado: detalle.id_estado,
           nombre_estado: estado?.nombre_estado ?? null,
           id_referencia_banco: detalle.id_referencia_banco ?? null,
+          nota:
+            titularParticipanteId !== null &&
+            detalle.id_participante === titularParticipanteId
+              ? null
+              : (detalle.nota ?? null),
           fecha_creacion: detalle.fecha_creacion,
           es_titular:
             titularParticipanteId !== null &&
@@ -3020,6 +3032,7 @@ export class TransaccionesService {
     fechaInicioInteres: string | null,
     porcentajeBase: number | null,
     cuotasSinIntereses: boolean,
+    nota: string | null = null,
   ): DetalleTransaccion[] {
     return cuotas.map((cuota, index) =>
       manager.create(DetalleTransaccion, {
@@ -3044,6 +3057,9 @@ export class TransaccionesService {
         id_tipo_transaccion: idTipoTransaccion,
         id_metodo_pago: idMetodoPago,
         id_estado: idEstado,
+        // La nota solo aplica a participantes; el titular siempre queda null.
+        nota:
+          idTipoTransaccion === DETALLE_TIPO_TRANSACCION_TITULAR_ID ? null : nota,
       }),
     );
   }
@@ -3293,6 +3309,7 @@ export class TransaccionesService {
           this.toCents(existente.monto) + this.toCents(Number(detalle.monto)),
         );
         existente.cantidad_cuotas += 1;
+        existente.nota = existente.nota ?? detalle.nota ?? null;
 
         existente.cuotas.push({
           monto: Number(detalle.monto),
@@ -3317,6 +3334,7 @@ export class TransaccionesService {
           },
         ],
         primera_cuota_pagada: false,
+        nota: detalle.nota ?? null,
       });
     }
 
@@ -3796,6 +3814,14 @@ export class TransaccionesService {
           : (resolvedInput.participantes_detalle.find(
               (detalle) => detalle.id_participante === idParticipante,
             )?.id_metodo_pago ?? resolvedInput.id_metodo_pago);
+      // Nota del participante, repetida en todas sus cuotas (pagadas o no).
+      // El titular nunca guarda nota.
+      const notaParticipante =
+        idParticipante === titularParticipanteId
+          ? null
+          : (resolvedInput.participantes_detalle.find(
+              (detalle) => detalle.id_participante === idParticipante,
+            )?.nota ?? null);
       const detallesOrdenados = [...detallesParticipante].sort((left, right) => {
         if ((left.numero_cuota ?? 1) !== (right.numero_cuota ?? 1)) {
           return (left.numero_cuota ?? 1) - (right.numero_cuota ?? 1);
@@ -3814,6 +3840,7 @@ export class TransaccionesService {
         for (const [index, detalle] of detallesAplicados.entries()) {
           detalle.numero_cuota = index + 1;
           detalle.total_cuotas = detallesAplicados.length;
+          detalle.nota = notaParticipante;
           if (aplicarMetodoPagoAPagadas) {
             detalle.id_metodo_pago = metodoPagoParticipante;
           }
@@ -3858,6 +3885,7 @@ export class TransaccionesService {
           // si se pidio, se actualiza su forma de pago.
           detalle.numero_cuota = index + 1;
           detalle.total_cuotas = totalCuotasActivas;
+          detalle.nota = notaParticipante;
           if (aplicarMetodoPagoAPagadas) {
             detalle.id_metodo_pago = metodoPagoParticipante;
           }
@@ -3870,6 +3898,7 @@ export class TransaccionesService {
         detalle.monto = this.toNumericString(cuotaEnviada.monto);
         detalle.fecha_programada = cuotaEnviada.fecha_programada;
         detalle.id_metodo_pago = metodoPagoParticipante;
+        detalle.nota = notaParticipante;
 
         detalle.fecha_inicio_interes = this.resolveFechaInicioInteresRestante(
           detalle.fecha_ultimo_calculo,
@@ -3935,6 +3964,7 @@ export class TransaccionesService {
           id_tipo_transaccion: detalleBase.id_tipo_transaccion,
           id_metodo_pago: metodoPagoParticipante,
           id_estado: estadoPendienteId,
+          nota: notaParticipante,
         });
         this.applyIngresoPagadoDefaultsToDetalleIfNeeded(
           nuevoDetalle,
@@ -3977,6 +4007,12 @@ export class TransaccionesService {
         idParticipante === titularParticipanteId
           ? null
           : (participantesNuevosMap.get(idParticipante) ?? null);
+      const notaParticipanteNuevo =
+        idParticipante === titularParticipanteId
+          ? null
+          : (resolvedInput.participantes_detalle.find(
+              (detalle) => detalle.id_participante === idParticipante,
+            )?.nota ?? null);
 
       for (const [index, cuotaEnviada] of cuotasEnviadas.entries()) {
         const nuevoDetalle = manager.create(DetalleTransaccion, {
@@ -4008,6 +4044,7 @@ export class TransaccionesService {
               : DETALLE_TIPO_TRANSACCION_PARTICIPANTE_ID,
           id_metodo_pago: resolvedInput.id_metodo_pago,
           id_estado: estadoPendienteId,
+          nota: notaParticipanteNuevo,
         });
         this.applyIngresoPagadoDefaultsToDetalleIfNeeded(
           nuevoDetalle,

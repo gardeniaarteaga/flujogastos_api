@@ -89,6 +89,13 @@ export class DetalleTransaccion {
   @Column({ name: 'id_referencia_banco', type: 'varchar', length: 20, nullable: true })
   id_referencia_banco!: string | null;
 
+  /**
+   * Nota opcional del participante. Se repite en todas sus cuotas. El titular nunca
+   * guarda nota (queda null); la herencia de la nota del titular es solo visual.
+   */
+  @Column({ name: 'nota', type: 'varchar', length: 75, nullable: true })
+  nota!: string | null;
+
   @CreateDateColumn({ name: 'fecha_creacion', type: 'timestamp' })
   fecha_creacion!: Date;
 }

@@ -6,7 +6,9 @@ import {
   IsInt,
   IsNumber,
   IsOptional,
+  IsString,
   Max,
+  MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -48,6 +50,12 @@ export class CreateDetalleTransaccionDto {
   @IsOptional()
   @IsBoolean()
   primera_cuota_pagada?: boolean;
+
+  /** Nota opcional del participante; vacia o ausente se guarda como null. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(75)
+  nota?: string | null;
 }
 
 

@@ -329,6 +329,11 @@ export class TransaccionesSchemaBootstrapService implements OnModuleInit {
          OR dias_interes IS NULL
     `);
 
+    await this.dataSource.query(`
+      ALTER TABLE detalle_transacciones
+      ADD COLUMN IF NOT EXISTS nota VARCHAR(75) NULL
+    `);
+
     await ensureParticipantesCuentaSchema(this.dataSource);
 
     await this.dataSource.query(`
