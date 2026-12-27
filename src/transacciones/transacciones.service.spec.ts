@@ -1791,4 +1791,128 @@ describe("TransaccionesService", () => {
       id_transaccion: 77,
     });
   });
+
+  describe("ampliarCuotas", () => {
+    const detalle = (extra: Partial<DetalleTransaccion>) =>
+      ({
+        id: 1,
+        id_usuario: 1,
+        id_transaccion: 77,
+        id_participante: 20,
+        monto: "10.00",
+        monto_pagado: "10.00",
+        interes_pagado: "0.00",
+        interes_pendiente: "0.00",
+        fecha_pago: "2026-11-05",
+        fecha_programada: "2026-11-05",
+        numero_cuota: 1,
+        total_cuotas: 2,
+        id_estado: 1,
+        ...extra,
+      }) as DetalleTransaccion;
+
+    const setup = (
+      detalles: DetalleTransaccion[],
+      extra: Partial<Transaccion> = {},
+    ) => {
+      const manager = {
+        create: jest.fn((_entity, value) => ({ ...value })),
+        save: jest.fn(async (_entity, value) => value),
+      };
+      const service = new TransaccionesService(
+        {
+          transaction: jest.fn(async (callback: any) => callback(manager)),
+        } as never,
+        ...(Array.from({ length: 9 }, () => createRepositoryMock()) as [
+          never, never, never, never, never, never, never, never, never,
+        ]),
+        { syncPagoAsignadoNotificationsSafely: jest.fn() } as never,
+      );
+      const internals = service as any;
+      const transaccion = {
+        id_transaccion: 77,
+        monto: "20.00",
+        id_tipo_transaccion: 1,
+        id_tipo_cuota: 1,
+        id_estado: 1,
+        saldo_pendiente: "0.00",
+        ...extra,
+      } as Transaccion;
+      jest.spyOn(internals, "ensureNotAdmin").mockResolvedValue(undefined);
+      jest.spyOn(internals, "findOneDetailed").mockResolvedValue({});
+      jest
+        .spyOn(internals, "findOwnedTransaccion")
+        .mockResolvedValue({ transaccion, detalles });
+      jest
+        .spyOn(internals, "findEstadoByFlagAndName")
+        .mockImplementation(async (_flag, nombre) => ({
+          id_estado: { PAGADO: 1, "PAGO PARCIAL": 3, PENDIENTE: 4 }[
+            nombre as string
+          ],
+        }));
+      return { service, manager, transaccion };
+    };
+    const nueva = {
+      cuotas: [{ monto: 10, fecha_programada: "2027-01-05" }],
+    };
+
+    it.each([
+      ["el titular solo", 20, []],
+      [
+        "un participante sin parte del titular",
+        30,
+        [detalle({ id: 9, monto: "0.00", monto_pagado: "0.00", fecha_pago: null })],
+      ],
+    ])("agrega cuotas al final para %s", async (_caso, idParticipante, resto) => {
+      const pagadas = [
+        detalle({ id: 1, id_participante: idParticipante }),
+        detalle({
+          id: 2,
+          id_participante: idParticipante,
+          numero_cuota: 2,
+          fecha_programada: "2026-12-05",
+        }),
+      ];
+      const { service, manager, transaccion } = setup([...pagadas, ...resto]);
+
+      await service.ampliarCuotas(77, nueva, 1);
+
+      expect(manager.create).toHaveBeenCalledTimes(1);
+      expect(manager.create).toHaveBeenCalledWith(
+        DetalleTransaccion,
+        expect.objectContaining({
+          id_participante: idParticipante,
+          monto: "10.00",
+          monto_pagado: "0.00",
+          numero_cuota: 3,
+          total_cuotas: 3,
+          fecha_programada: "2027-01-05",
+          id_estado: 4,
+        }),
+      );
+      expect(pagadas[0]).toMatchObject({
+        monto: "10.00",
+        monto_pagado: "10.00",
+        fecha_pago: "2026-11-05",
+        total_cuotas: 3,
+      });
+      expect(transaccion).toMatchObject({
+        monto: "30.00",
+        saldo_pendiente: "10.00",
+        id_estado: 3,
+      });
+    });
+
+    it.each([
+      ["hay dos personas", [detalle({}), detalle({ id: 2, id_participante: 30 })], {}],
+      ["es pago variable", [detalle({})], { id_tipo_cuota: 2 }],
+      ["esta anulada", [detalle({})], { id_estado: 2 }],
+      ["la fecha no es posterior", [detalle({ fecha_programada: "2027-01-05" })], {}],
+    ])("rechaza cuando %s", async (_caso, detalles, extra) => {
+      const { service, manager } = setup(detalles, extra);
+
+      await expect(service.ampliarCuotas(77, nueva, 1)).rejects.toThrow();
+      expect(manager.save).not.toHaveBeenCalled();
+    });
+  });
 });

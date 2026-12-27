@@ -11,6 +11,7 @@ import {
   Query,
 } from '@nestjs/common';
 
+import { AmpliarCuotasDto } from './dto/ampliar-cuotas.dto';
 import { ApplyPagosMasivosDto } from './dto/apply-pagos-masivos.dto';
 import { ApplyPagosTransaccionDto } from './dto/apply-pagos-transaccion.dto';
 import { CreateTransaccionDto } from './dto/create-transaccion.dto';
@@ -113,6 +114,20 @@ export class TransaccionesController {
     return this.transaccionesService.applyPagos(
       id,
       applyPagosDto,
+      this.resolveIdUsuario(authenticatedUserId, idUsuario),
+    );
+  }
+
+  @Patch(':id/ampliar-cuotas')
+  ampliarCuotas(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() ampliarCuotasDto: AmpliarCuotasDto,
+    @Headers('x-user-id') authenticatedUserId?: string,
+    @Query('id_usuario') idUsuario?: string,
+  ) {
+    return this.transaccionesService.ampliarCuotas(
+      id,
+      ampliarCuotasDto,
       this.resolveIdUsuario(authenticatedUserId, idUsuario),
     );
   }

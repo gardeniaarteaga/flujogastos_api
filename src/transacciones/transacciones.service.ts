@@ -20,6 +20,7 @@ import { getIdUsuarioRelacionado } from "../participantes/participante-cuenta.ut
 import { Subcategoria } from "../subcategorias/entities/subcategoria.entity";
 import { TipoTransaccion } from "../tipo-transaccion/entities/tipo-transaccion.entity";
 import { Usuario } from "../usuarios/entities/usuario.entity";
+import { AmpliarCuotasDto } from "./dto/ampliar-cuotas.dto";
 import { ApplyPagosMasivosDto } from "./dto/apply-pagos-masivos.dto";
 import { ApplyPagosTransaccionDto } from "./dto/apply-pagos-transaccion.dto";
 import { ApplyCuotaActualizadaDto } from "./dto/apply-cuota-actualizada.dto";
@@ -943,6 +944,158 @@ export class TransaccionesService {
       transacciones_actualizadas: Array.from(detalleIdsPorTransaccion.keys()),
       detalles_pagados: idsDetalle.length,
     };
+  }
+
+  /**
+   * Amplia el plazo de un gasto con cuotas fijas que pertenece a una sola persona
+   * (el titular solo, o un unico participante sin parte del titular): agrega cuotas
+   * al final y aumenta el monto total. Las cuotas existentes conservan su monto,
+   * fechas y pagos; solo cambia su total_cuotas.
+   */
+  async ampliarCuotas(
+    id: number,
+    ampliarCuotasDto: AmpliarCuotasDto,
+    idUsuario: number,
+  ): Promise<TransaccionResponse> {
+    await this.ensureNotAdmin(idUsuario);
+    const { transaccion, detalles } = await this.findOwnedTransaccion(
+      id,
+      idUsuario,
+    );
+
+    if (this.isTransaccionAnulada(transaccion)) {
+      throw new BadRequestException(
+        "No puedes agregar cuotas a una transaccion anulada",
+      );
+    }
+
+    if (
+      transaccion.id_tipo_transaccion !== 1 ||
+      transaccion.id_tipo_cuota === TIPO_CUOTA_VARIABLE_ID
+    ) {
+      throw new BadRequestException(
+        "Solo puedes ampliar el plazo de gastos con cuotas fijas",
+      );
+    }
+
+    // La cuota en 0.00 que queda al titular sin participacion no cuenta como persona.
+    const existentes = detalles.filter(
+      (detalle) =>
+        !this.isDetalleAnulado(detalle) &&
+        this.toCents(Number(detalle.monto)) > 0,
+    );
+    const participantes = new Set(
+      existentes.map((detalle) => detalle.id_participante),
+    );
+
+    if (participantes.size !== 1) {
+      throw new BadRequestException(
+        "Solo puedes agregar cuotas cuando la transaccion pertenece a una sola persona",
+      );
+    }
+
+    const cuotas = ampliarCuotasDto.cuotas
+      .map((cuota) => ({
+        monto: cuota.monto,
+        fecha_programada: cuota.fecha_programada.slice(0, 10),
+      }))
+      .sort((left, right) =>
+        left.fecha_programada.localeCompare(right.fecha_programada),
+      );
+    const ultimaFecha = existentes.reduce((ultima, detalle) => {
+      const fecha =
+        this.normalizeOptionalIsoDate(detalle.fecha_programada) ?? "";
+      return fecha > ultima ? fecha : ultima;
+    }, "");
+
+    if (cuotas[0].fecha_programada <= ultimaFecha) {
+      throw new BadRequestException(
+        "Las cuotas nuevas deben ser posteriores a la ultima cuota existente. Recarga la transaccion e intenta de nuevo",
+      );
+    }
+
+    const estadoPendiente = await this.findEstadoByFlagAndName(
+      "T",
+      "PENDIENTE",
+    );
+    const estadoPagoParcial = await this.findEstadoByFlagAndName(
+      "T",
+      "PAGO PARCIAL",
+    );
+    const estadoPagado = await this.findEstadoByFlagAndName("T", "PAGADO");
+    const detallesActualizados = [...detalles];
+    const ultima = existentes.reduce((actual, detalle) =>
+      detalle.numero_cuota > actual.numero_cuota ? detalle : actual,
+    );
+    const totalCuotas = ultima.numero_cuota + cuotas.length;
+
+    await this.dataSource.transaction(async (manager) => {
+      for (const detalle of existentes) {
+        detalle.total_cuotas = totalCuotas;
+        await manager.save(DetalleTransaccion, detalle);
+      }
+
+      for (const [index, cuota] of cuotas.entries()) {
+        const nuevoDetalle = manager.create(DetalleTransaccion, {
+          id_usuario: ultima.id_usuario,
+          id_transaccion: ultima.id_transaccion,
+          fecha_pago: null,
+          fecha_programada: cuota.fecha_programada,
+          // Es un cargo futuro: no genera intereses antes de su propia fecha.
+          fecha_inicio_interes: cuota.fecha_programada,
+          interes_acumulado: this.toNumericString(0),
+          interes_pagado: this.toNumericString(0),
+          interes_pendiente: this.toNumericString(0),
+          fecha_ultimo_calculo: null,
+          dias_interes: 0,
+          id_participante: ultima.id_participante,
+          id_usuario_relacionado: ultima.id_usuario_relacionado,
+          monto: this.toNumericString(cuota.monto),
+          monto_pagado: this.toNumericString(0),
+          numero_cuota: ultima.numero_cuota + index + 1,
+          total_cuotas: totalCuotas,
+          id_tipo_transaccion: ultima.id_tipo_transaccion,
+          id_metodo_pago: ultima.id_metodo_pago,
+          id_estado: estadoPendiente.id_estado,
+          nota: ultima.nota ?? null,
+        });
+        detallesActualizados.push(
+          await manager.save(DetalleTransaccion, nuevoDetalle),
+        );
+      }
+
+      const montoAgregadoCentavos = cuotas.reduce(
+        (sum, cuota) => sum + this.toCents(cuota.monto),
+        0,
+      );
+      transaccion.monto = this.toNumericString(
+        this.centsToAmount(
+          this.toCents(Number(transaccion.monto)) + montoAgregadoCentavos,
+        ),
+      );
+      transaccion.id_estado = this.resolveEstadoTransaccionDesdeDetalles(
+        transaccion.id_tipo_transaccion,
+        detallesActualizados,
+        estadoPendiente.id_estado,
+        estadoPagoParcial.id_estado,
+        estadoPagado.id_estado,
+      );
+      transaccion.saldo_pendiente = this.toNumericString(
+        this.calculateTransaccionSaldoPendiente(detallesActualizados),
+      );
+      await manager.save(Transaccion, transaccion);
+    });
+
+    await this.notificacionesService.syncPagoAsignadoNotificationsSafely({
+      idUsuarioOrigen: idUsuario,
+      idTransaccion: id,
+      descripcion: transaccion.descripcion,
+      fecha: transaccion.fecha,
+      pagoVariable: false,
+      detalles: detallesActualizados,
+    });
+
+    return this.findOneDetailed(id, idUsuario);
   }
 
   private async splitDetalleAfterPartialPayment(
