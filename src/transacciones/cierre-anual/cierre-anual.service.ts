@@ -111,6 +111,15 @@ export interface ReporteAnual {
   cuotas: number;
   resumen: ConsolidadoAnualItem[];
   transacciones_por_forma_pago: { id_metodo_pago: number; transacciones: number }[];
+  /**
+   * Transacciones distintas por participante: una transaccion con cuotas en varias
+   * formas de pago aparece en varias filas del resumen.
+   */
+  transacciones_por_participante: {
+    id_usuario: number;
+    id_participante: number;
+    transacciones: number;
+  }[];
   /** Lo ya consolidado de este usuario en cierres anteriores del anio. */
   consolidado: ConsolidadoAnualItem[];
 }
@@ -536,7 +545,7 @@ export class CierreAnualService implements OnModuleInit {
 
     const params = [anio, idUsuarioSesion];
 
-    const [conteoRows, resumenRows, porMetodoRows, consolidadoRows] = await Promise.all([
+    const [conteoRows, resumenRows, porMetodoRows, porParticipanteRows, consolidadoRows] = await Promise.all([
       this.dataSource.query(
         `
         WITH ${REPORTE_USUARIO_CTE}
@@ -568,6 +577,20 @@ export class CierreAnualService implements OnModuleInit {
         `,
         params,
       ) as Promise<RawRow[]>,
+      this.dataSource.query(
+        `
+        WITH ${REPORTE_USUARIO_CTE}
+        SELECT t.id_usuario, d.id_participante,
+               COUNT(DISTINCT d.id_transaccion)::int AS transacciones
+        FROM candidatas c
+        JOIN transacciones t         ON t.id_transaccion = c.id_transaccion
+        JOIN detalle_transacciones d ON d.id_transaccion = t.id_transaccion
+        WHERE d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
+          AND ${CUOTA_VISIBLE_USUARIO}
+        GROUP BY t.id_usuario, d.id_participante
+        `,
+        params,
+      ) as Promise<RawRow[]>,
       this.findConsolidadoRows(this.dataSource, anio, idUsuarioSesion),
     ]);
 
@@ -580,6 +603,11 @@ export class CierreAnualService implements OnModuleInit {
       resumen: this.sortItems(resumenRows.map((row) => this.mapItem(row))),
       transacciones_por_forma_pago: porMetodoRows.map((row) => ({
         id_metodo_pago: this.toInt(row.id_metodo_pago),
+        transacciones: this.toInt(row.transacciones),
+      })),
+      transacciones_por_participante: porParticipanteRows.map((row) => ({
+        id_usuario: this.toInt(row.id_usuario),
+        id_participante: this.toInt(row.id_participante),
         transacciones: this.toInt(row.transacciones),
       })),
       consolidado: consolidadoRows,
