@@ -114,11 +114,17 @@ export interface CierreAnualResultado {
 }
 
 /**
- * Reporte anual de un usuario: mismo calculo que la vista previa del cierre,
+ * Reporte anual de un usuario (o de todos, para el administrador): mismo calculo que la vista previa del cierre,
  * pero solo de sus transacciones y sin proyeccion ni borrado.
  */
 export interface ReporteAnual {
   anio: number;
+  /** Usuario mostrado (null = todos, solo administrador). */
+  id_usuario_filtro: number | null;
+  /** Usuarios que el administrador puede elegir; vacio para los demas roles. */
+  usuarios: { id_usuario: number; nombre: string }[];
+  /** Catalogo de participantes del usuario mostrado (nombre y quien es titular). */
+  participantes: ParticipanteReporte[];
   transacciones: number;
   cuotas: number;
   resumen: ConsolidadoAnualItem[];
@@ -136,6 +142,14 @@ export interface ReporteAnual {
   }[];
   /** Lo ya consolidado de este usuario en cierres anteriores del anio. */
   consolidado: ConsolidadoAnualItem[];
+}
+
+export interface ParticipanteReporte {
+  id_participante: number;
+  nombre_participante: string | null;
+  id_usuario: number;
+  nombre_usuario: string | null;
+  es_titular: boolean;
 }
 
 /** Fila del consolidado a la que pertenece un detalle. */
@@ -223,7 +237,7 @@ const CANDIDATAS_CTE = candidatasCte();
  * ciclos ya pagados que estan en historial_transacciones. "Gastado" suma todas las
  * cuotas y "Capital pagado" solo lo efectivamente pagado. `clave` une cada cuota con
  * su transaccion o con su ciclo del historial. Las cuotas visibles para el usuario se
- * filtran con CUOTA_VISIBLE_USUARIO. Parametros: $1 = anio, $2 = id_usuario.
+ * filtran con CUOTA_VISIBLE_USUARIO. Parametros: $1 = anio, $2 = id_usuario (NULL = todos).
  */
 const REPORTE_USUARIO_CTE = `
   transacciones_reporte AS (
@@ -276,8 +290,9 @@ const ORIGEN_REPORTE = `
 /**
  * Cuotas que el usuario $2 puede ver: todas las de sus transacciones y, de las
  * transacciones de otros, solo las que le compartieron (no las de terceros).
+ * Con $2 = NULL (administrador) son visibles las de todos los usuarios.
  */
-const CUOTA_VISIBLE_USUARIO = `(t.id_usuario = $2::int OR d.id_usuario_relacionado = $2::int)`;
+const CUOTA_VISIBLE_USUARIO = `($2::int IS NULL OR t.id_usuario = $2::int OR d.id_usuario_relacionado = $2::int)`;
 
 const resumenSql = (origen: string, filtroCuota = ''): string => `
   SELECT
@@ -590,12 +605,21 @@ export class CierreAnualService implements OnModuleInit {
    * Reporte anual del usuario de la sesion (cualquier rol): todas sus
    * transacciones del anio (pagadas o pendientes), agrupadas igual que el cierre, mas lo que ya
    * tenga consolidado. Solo permite el anio actual y el anterior. No modifica datos.
+   * El administrador ve a todos los usuarios o al que elija en idUsuarioFiltro.
    */
-  async reporteAnual(anio: number, idUsuarioSesion: number): Promise<ReporteAnual> {
+  async reporteAnual(
+    anio: number,
+    idUsuarioSesion: number,
+    idUsuarioFiltro: number | null = null,
+  ): Promise<ReporteAnual> {
     this.validateAnioReporte(anio);
+    const { esAdmin, idUsuarioVisible } = await this.resolveVisibilidadReporte(
+      idUsuarioSesion,
+      idUsuarioFiltro,
+    );
     await this.ensureSchemaReady();
 
-    const params = [anio, idUsuarioSesion];
+    const params = [anio, idUsuarioVisible];
 
     const [
       conteoRows,
@@ -604,6 +628,8 @@ export class CierreAnualService implements OnModuleInit {
       porTipoRows,
       porParticipanteRows,
       consolidadoRows,
+      usuarios,
+      participantes,
     ] = await Promise.all([
       this.dataSource.query(
         `
@@ -656,13 +682,18 @@ export class CierreAnualService implements OnModuleInit {
         `,
         params,
       ) as Promise<RawRow[]>,
-      this.findConsolidadoRows(this.dataSource, anio, idUsuarioSesion),
+      this.findConsolidadoRows(this.dataSource, anio, idUsuarioVisible),
+      esAdmin ? this.findUsuarios() : Promise.resolve([]),
+      this.findParticipantes(idUsuarioVisible),
     ]);
 
     const conteo = conteoRows[0] ?? {};
 
     return {
       anio,
+      id_usuario_filtro: idUsuarioVisible,
+      usuarios,
+      participantes,
       transacciones: this.toInt(conteo.transacciones),
       cuotas: this.toInt(conteo.cuotas),
       resumen: this.sortItems(resumenRows.map((row) => this.mapItem(row))),
@@ -688,30 +719,101 @@ export class CierreAnualService implements OnModuleInit {
   /**
    * Detalle de una fila del reporte anual. `fila.id_usuario` es el dueno de la
    * transaccion (puede ser otro si se la compartieron), pero solo se devuelven
-   * cuotas visibles para el usuario de la sesion.
+   * cuotas visibles para el usuario de la sesion (todas si es administrador).
    */
   async reporteAnualDetalle(
     anio: number,
     fila: ConsolidadoFilaFiltro,
     idUsuarioSesion: number,
+    idUsuarioFiltro: number | null = null,
   ): Promise<CierreAnualDetalleItem[]> {
     this.validateAnioReporte(anio);
+    const { idUsuarioVisible } = await this.resolveVisibilidadReporte(
+      idUsuarioSesion,
+      idUsuarioFiltro,
+    );
 
-    return this.findDetalleRows(anio, fila, idUsuarioSesion);
+    return this.findDetalleRows(anio, fila, { idUsuarioVisible });
   }
 
   /**
-   * Cuotas de una fila. Sin `idUsuarioVisible` (cierre anual) usa las candidatas
+   * Alcance del reporte anual: el administrador ve a todos (null) o al usuario que
+   * elija; los demas roles solo se ven a si mismos.
+   */
+  private async resolveVisibilidadReporte(
+    idUsuarioSesion: number,
+    idUsuarioFiltro: number | null,
+  ): Promise<{ esAdmin: boolean; idUsuarioVisible: number | null }> {
+    const { esAdmin } = await this.findRolUsuario(idUsuarioSesion);
+
+    if (esAdmin) {
+      return { esAdmin, idUsuarioVisible: idUsuarioFiltro };
+    }
+
+    if (idUsuarioFiltro !== null && idUsuarioFiltro !== idUsuarioSesion) {
+      throw new ForbiddenException('Solo el administrador puede ver el reporte de otros usuarios');
+    }
+
+    return { esAdmin, idUsuarioVisible: idUsuarioSesion };
+  }
+
+  /** Misma regla que el catalogo de participantes (null = todos). */
+  private async findParticipantes(idUsuario: number | null): Promise<ParticipanteReporte[]> {
+    const rows = (await this.dataSource.query(
+      `
+      SELECT
+        x.id_participante, x.nombre_participante, x.es_titular, x.id_usuario,
+        COALESCE(NULLIF(TRIM(u.nombre_completo), ''), u.username) AS nombre_usuario
+      FROM (
+        SELECT
+          p.id_participante, p.nombre_participante, p.es_titular,
+          CASE WHEN p.es_titular THEN COALESCE(p.id_usuario_cuenta, p.id_usuario)
+               ELSE p.id_usuario END AS id_usuario
+        FROM participantes p
+      ) x
+      LEFT JOIN usuarios u ON u.id_usuario = x.id_usuario
+      WHERE $1::int IS NULL OR x.id_usuario = $1::int
+      ORDER BY x.id_participante
+      `,
+      [idUsuario],
+    )) as RawRow[];
+
+    return rows.map((row) => ({
+      id_participante: this.toInt(row.id_participante),
+      nombre_participante: this.toNullableString(row.nombre_participante),
+      id_usuario: this.toInt(row.id_usuario),
+      nombre_usuario: this.toNullableString(row.nombre_usuario),
+      es_titular: row.es_titular === true,
+    }));
+  }
+
+  private async findUsuarios(): Promise<{ id_usuario: number; nombre: string }[]> {
+    const rows = (await this.dataSource.query(
+      `
+      SELECT id_usuario, COALESCE(NULLIF(TRIM(nombre_completo), ''), username) AS nombre
+      FROM usuarios
+      ORDER BY nombre, id_usuario
+      `,
+    )) as RawRow[];
+
+    return rows.map((row) => ({
+      id_usuario: this.toInt(row.id_usuario),
+      nombre: this.toNullableString(row.nombre) ?? 'Usuario ' + this.toInt(row.id_usuario),
+    }));
+  }
+
+  /**
+   * Cuotas de una fila. Sin `reporte` (cierre anual) usa las candidatas
    * totalmente pagadas; con el (reporte anual) usa todas las transacciones del
-   * anio y solo las cuotas visibles para ese usuario.
+   * anio y solo las cuotas visibles para ese usuario (null = todos).
    */
   private async findDetalleRows(
     anio: number,
     fila: ConsolidadoFilaFiltro,
-    idUsuarioVisible: number | null = null,
+    reporte: { idUsuarioVisible: number | null } | null = null,
   ): Promise<CierreAnualDetalleItem[]> {
-    const esReporte = idUsuarioVisible !== null;
-    const segundoParametro = esReporte ? idUsuarioVisible : await this.findEstadoPagadoId();
+    const esReporte = reporte !== null;
+    const segundoParametro = reporte ? reporte.idUsuarioVisible : await this.findEstadoPagadoId();
     const rows = (await this.dataSource.query(
       `
       WITH ${esReporte ? REPORTE_USUARIO_CTE : CANDIDATAS_CTE}
@@ -925,6 +1027,18 @@ export class CierreAnualService implements OnModuleInit {
 
   /** El cierre anual es exclusivo del rol administrador. Devuelve el nombre del admin. */
   private async assertAdmin(idUsuario: number): Promise<string> {
+    const { esAdmin, nombre } = await this.findRolUsuario(idUsuario);
+
+    if (!esAdmin) {
+      throw new ForbiddenException('Solo el administrador puede usar el cierre anual');
+    }
+
+    return `${nombre ?? 'Administrador'} (id ${idUsuario})`;
+  }
+
+  private async findRolUsuario(
+    idUsuario: number,
+  ): Promise<{ esAdmin: boolean; nombre: string | null }> {
     const rows = (await this.dataSource.query(
       `
       SELECT id_rol, COALESCE(NULLIF(TRIM(nombre_completo), ''), username) AS nombre
@@ -934,11 +1048,10 @@ export class CierreAnualService implements OnModuleInit {
       [idUsuario],
     )) as RawRow[];
 
-    if (this.toInt(rows[0]?.id_rol) !== ADMIN_ROLE_ID) {
-      throw new ForbiddenException('Solo el administrador puede usar el cierre anual');
-    }
-
-    return `${this.toNullableString(rows[0]?.nombre) ?? 'Administrador'} (id ${idUsuario})`;
+    return {
+      esAdmin: this.toInt(rows[0]?.id_rol) === ADMIN_ROLE_ID,
+      nombre: this.toNullableString(rows[0]?.nombre),
+    };
   }
 
   private async findEstadoPagadoId(): Promise<number> {

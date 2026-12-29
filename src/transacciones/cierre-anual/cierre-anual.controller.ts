@@ -73,16 +73,19 @@ export class CierreAnualController {
 
   /**
    * Reporte anual (cualquier rol, solo lectura). Usa SIEMPRE el usuario de la
-   * sesion (header x-user-id); se ignora cualquier id_usuario en la URL.
+   * sesion (header x-user-id); se ignora cualquier id_usuario en la URL. El
+   * administrador ve a todos y puede elegir uno con id_usuario_filtro.
    */
   @Get('reporte')
   reporte(
     @Headers('x-user-id') authenticatedUserId?: string,
     @Query('anio') anio?: string,
+    @Query('id_usuario_filtro') idUsuarioFiltro?: string,
   ) {
     return this.cierreAnualService.reporteAnual(
       this.parseAnio(anio),
       this.resolveIdUsuario(authenticatedUserId),
+      this.parseFiltroUsuario(idUsuarioFiltro),
     );
   }
 
@@ -94,6 +97,7 @@ export class CierreAnualController {
     @Query('id_participante') idParticipante?: string,
     @Query('id_tipo_transaccion') idTipoTransaccion?: string,
     @Query('id_metodo_pago') idMetodoPago?: string,
+    @Query('id_usuario_filtro') idUsuarioFiltro?: string,
   ) {
     return this.cierreAnualService.reporteAnualDetalle(
       this.parseAnio(anio),
@@ -104,6 +108,7 @@ export class CierreAnualController {
         id_metodo_pago: this.parseEntero(idMetodoPago, 'id_metodo_pago', true),
       },
       this.resolveIdUsuario(authenticatedUserId),
+      this.parseFiltroUsuario(idUsuarioFiltro),
     );
   }
 
@@ -119,6 +124,10 @@ export class CierreAnualController {
     }
 
     return parsedValue;
+  }
+
+  private parseFiltroUsuario(value?: string): number | null {
+    return value?.trim() ? this.parseEntero(value, 'id_usuario_filtro') : null;
   }
 
   private parseEntero(value: string | undefined, campo: string, permitirCero = false): number {
