@@ -978,7 +978,10 @@ export class TransaccionesService {
           visibleTransaccion.transaccion,
           detallesActualizados,
           estadoPagado.id_estado,
-        ).todasPagadas;
+        ).todasPagadas &&
+        !(await this.isFormaPagoEfectivo(
+          visibleTransaccion.transaccion.id_metodo_pago,
+        ));
       deudaCancelada =
         visibleTransaccion.transaccion.id_tipo_transaccion === 1 &&
         notificacionesCobro.length > 0 &&
@@ -1136,6 +1139,8 @@ export class TransaccionesService {
         "Solo puedes ampliar el plazo de gastos con cuotas fijas",
       );
     }
+
+    await this.ensureFormaPagoAdmiteMasCuotas(transaccion.id_metodo_pago);
 
     // La cuota en 0.00 que queda al titular sin participacion no cuenta como persona.
     const existentes = detalles.filter(
@@ -1310,6 +1315,8 @@ export class TransaccionesService {
             "Solo puedes crear mas cuotas en gastos que no esten anulados",
           );
         }
+
+        await this.ensureFormaPagoAdmiteMasCuotas(transaccion.id_metodo_pago);
 
         const esVariable = transaccion.id_tipo_cuota === TIPO_CUOTA_VARIABLE_ID;
         const existentes = await manager.find(DetalleTransaccion, {
@@ -3330,6 +3337,25 @@ export class TransaccionesService {
     );
     detalle.interes_pendiente = this.toNumericString(0);
     detalle.interes_acumulado = this.toNumericString(0);
+  }
+
+  private async isFormaPagoEfectivo(idFormaPago: number): Promise<boolean> {
+    const formaPago = await this.formasPagoRepository.findOne({
+      where: { id_metodo: idFormaPago },
+    });
+
+    return formaPago?.nombre_metodo?.trim().toLowerCase() === "efectivo";
+  }
+
+  /** En efectivo no se agregan ni se crean cuotas nuevas. */
+  private async ensureFormaPagoAdmiteMasCuotas(
+    idFormaPago: number,
+  ): Promise<void> {
+    if (await this.isFormaPagoEfectivo(idFormaPago)) {
+      throw new BadRequestException(
+        "No se pueden agregar cuotas a transacciones pagadas en efectivo",
+      );
+    }
   }
 
   private async findVisibleFormaPago(

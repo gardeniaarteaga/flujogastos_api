@@ -1088,7 +1088,10 @@ describe("TransaccionesService", () => {
     expect(applyPagosSpy).not.toHaveBeenCalled();
   });
 
-  it("crea notificacion de pago recibido cuando un participante paga una transaccion compartida ajena", async () => {
+  it.each([
+    ["Visa", true],
+    ["Efectivo", false],
+  ])("crea notificacion de pago recibido cuando un participante paga una transaccion compartida ajena (%s)", async (nombreMetodo, ultimaCuotaPagada) => {
     const manager = {
       save: jest.fn(async (_entity: unknown, value: unknown) => value),
     };
@@ -1118,6 +1121,9 @@ describe("TransaccionesService", () => {
       notificacionesService as never,
     );
     const serviceInternals = service as any;
+    serviceInternals.formasPagoRepository.findOne.mockResolvedValue({
+      nombre_metodo: nombreMetodo,
+    });
 
     jest.spyOn(serviceInternals, "findAccessibleTransaccion").mockResolvedValue({
       transaccion: {
@@ -1193,7 +1199,7 @@ describe("TransaccionesService", () => {
       idTransaccion: 77,
       descripcion: "Pago compartido de prueba",
       fecha: "2026-06-10",
-      ultimaCuotaPagada: true,
+      ultimaCuotaPagada,
       deudaCancelada: false,
       detalles: [
         {
@@ -2032,6 +2038,16 @@ describe("TransaccionesService", () => {
       await expect(service.ampliarCuotas(77, nueva, 1)).rejects.toThrow();
       expect(manager.save).not.toHaveBeenCalled();
     });
+
+    it("rechaza sin cambios cuando la forma de pago es efectivo", async () => {
+      const { service, manager } = setup([detalle({})]);
+      (service as any).formasPagoRepository.findOne.mockResolvedValue({
+        nombre_metodo: "Efectivo",
+      });
+
+      await expect(service.ampliarCuotas(77, nueva, 1)).rejects.toThrow("efectivo");
+      expect(manager.save).not.toHaveBeenCalled();
+    });
   });
 
   describe("pasarAlTitular", () => {
@@ -2325,6 +2341,18 @@ describe("TransaccionesService", () => {
       ).rejects.toThrow();
       expect(manager.query).not.toHaveBeenCalled();
       expect(manager.delete).not.toHaveBeenCalled();
+      expect(manager.save).not.toHaveBeenCalled();
+    });
+
+    it("rechaza sin cambios cuando la forma de pago es efectivo", async () => {
+      const { service, manager } = setup([cuota({})]);
+      (service as any).formasPagoRepository.findOne.mockResolvedValue({
+        nombre_metodo: "Efectivo",
+      });
+
+      await expect(
+        service.renovarCuotas(77, { fechas, montos }, 1),
+      ).rejects.toThrow("efectivo");
       expect(manager.save).not.toHaveBeenCalled();
     });
   });
