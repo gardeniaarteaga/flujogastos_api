@@ -25,10 +25,15 @@ import { ApplyPagosMasivosDto } from "./dto/apply-pagos-masivos.dto";
 import { ApplyPagosTransaccionDto } from "./dto/apply-pagos-transaccion.dto";
 import { ApplyCuotaActualizadaDto } from "./dto/apply-cuota-actualizada.dto";
 import { CuotaProgramadaDto } from "./dto/cuota-programada.dto";
+import { RenovarCuotasDto } from "./dto/renovar-cuotas.dto";
 import { CreateTransaccionDto } from "./dto/create-transaccion.dto";
 import { UpdateTransaccionDto } from "./dto/update-transaccion.dto";
 import { DetalleTransaccion } from "./entities/detalle-transaccion.entity";
 import { Transaccion } from "./entities/transaccion.entity";
+import {
+  ARCHIVAR_CUOTAS_SQL,
+  HISTORIAL_VISIBLE_SQL,
+} from "./historial-transacciones.sql";
 
 const DETALLE_TIPO_TRANSACCION_TITULAR_ID = 1;
 const DETALLE_TIPO_TRANSACCION_PARTICIPANTE_ID = 2;
@@ -121,6 +126,10 @@ type TransaccionResponse = {
   titular: string | null;
   cantidad_participantes: number;
   participantes_detalle: TransaccionDetalleResponse[];
+  /** Solo en el listado: ciclos ya pagados que estan en el historial. */
+  ciclos_historial?: number;
+  /** Presente solo si el registro viene del historial (no es la transaccion activa). */
+  ciclo?: number;
 };
 
 type ResolvedTransaccionInput = {
@@ -287,7 +296,15 @@ export class TransaccionesService {
     return this.findOneDetailed(idTransaccion, idUsuario);
   }
 
-  async findAll(idUsuario: number): Promise<TransaccionResponse[]> {
+  /**
+   * Con `incluirHistorial` agrega los ciclos ya pagados de transacciones renovadas,
+   * con el mismo formato que una transaccion (para reportes). Comparten id_transaccion
+   * con la activa y se distinguen por `ciclo`.
+   */
+  async findAll(
+    idUsuario: number,
+    incluirHistorial = false,
+  ): Promise<TransaccionResponse[]> {
     const transaccionesPropias = await this.transaccionesRepository.find({
       where: { id_usuario: idUsuario },
       order: { fecha: "DESC", id_transaccion: "DESC" },
@@ -326,7 +343,116 @@ export class TransaccionesService {
       return right.id_transaccion - left.id_transaccion;
     });
 
-    return this.buildDetailedResponses(transacciones, idUsuario);
+    const [activas, historial] = await Promise.all([
+      this.buildDetailedResponses(transacciones, idUsuario),
+      this.findHistorial(idUsuario),
+    ]);
+    const ciclosPorTransaccion = new Map<number, number>();
+    historial.forEach(({ id_transaccion }) =>
+      ciclosPorTransaccion.set(
+        id_transaccion,
+        (ciclosPorTransaccion.get(id_transaccion) ?? 0) + 1,
+      ),
+    );
+    const respuestas = activas.map((transaccion) => ({
+      ...transaccion,
+      ciclos_historial:
+        ciclosPorTransaccion.get(transaccion.id_transaccion) ?? 0,
+    }));
+
+    return incluirHistorial ? [...respuestas, ...historial] : respuestas;
+  }
+
+  /** Ciclos pagados de transacciones renovadas, del mas reciente al mas antiguo. */
+  async findHistorial(
+    idUsuario: number,
+    idTransaccion: number | null = null,
+  ): Promise<TransaccionResponse[]> {
+    const filas = (await this.dataSource.query(HISTORIAL_VISIBLE_SQL, [
+      idUsuario,
+      idTransaccion,
+    ])) as Array<Record<string, any>>;
+
+    if (filas.length === 0) {
+      return [];
+    }
+
+    const estadoPagado = await this.findEstadoByFlagAndName("T", "PAGADO");
+    const filasPorCiclo = new Map<number, Array<Record<string, any>>>();
+    filas.forEach((fila) => {
+      const grupo = filasPorCiclo.get(fila.ciclo) ?? [];
+      grupo.push(fila);
+      filasPorCiclo.set(fila.ciclo, grupo);
+    });
+
+    // Se arma ciclo por ciclo: dentro de un ciclo cada id_transaccion es unico.
+    const ciclos = await Promise.all(
+      Array.from(filasPorCiclo.entries()).map(async ([ciclo, grupo]) => {
+        const transacciones = new Map<number, Transaccion>();
+        grupo.forEach((fila) => {
+          if (!transacciones.has(fila.id_transaccion)) {
+            transacciones.set(fila.id_transaccion, {
+              id_transaccion: fila.id_transaccion,
+              id_usuario: fila.id_usuario,
+              fecha: fila.fecha_iso,
+              monto: fila.monto_transaccion,
+              id_tipo_transaccion: fila.id_tipo_transaccion,
+              id_tipo_cuota: fila.id_tipo_cuota,
+              id_metodo_pago: fila.id_metodo_transaccion,
+              id_categoria: fila.id_categoria,
+              id_subcategoria: fila.id_subcategoria,
+              id_estado: estadoPagado.id_estado,
+              id_estado_registro: fila.id_estado_registro,
+              descripcion: fila.descripcion,
+              intereses: fila.intereses_transaccion,
+              saldo_pendiente: "0.00",
+              cuotas_sin_intereses: fila.cuotas_sin_intereses,
+              recordatorio_pago: false,
+              fecha_ultimo_pago: fila.fecha_ultimo_pago,
+              fecha_creacion: fila.fecha_archivado,
+              pagocompartido: fila.pagocompartido,
+              comentario: fila.comentario,
+            });
+          }
+        });
+        const detalles = grupo.map(
+          (fila): DetalleTransaccion => ({
+            // Negativo para no coincidir nunca con una cuota activa.
+            id: -fila.id_historial,
+            id_usuario: fila.id_usuario,
+            id_transaccion: fila.id_transaccion,
+            fecha_pago: fila.fecha_pago_iso,
+            fecha_programada: fila.fecha_programada_iso,
+            fecha_inicio_interes: null,
+            interes_acumulado: fila.interes_acumulado,
+            interes_pagado: fila.interes_pagado,
+            interes_pendiente: "0.00",
+            fecha_ultimo_calculo: null,
+            dias_interes: 0,
+            id_participante: fila.id_participante,
+            id_usuario_relacionado: fila.id_usuario_relacionado,
+            monto: fila.monto,
+            monto_pagado: fila.monto_pagado,
+            numero_cuota: fila.numero_cuota,
+            total_cuotas: fila.total_cuotas,
+            id_tipo_transaccion: fila.id_tipo_detalle,
+            id_metodo_pago: fila.id_metodo_pago,
+            id_estado: fila.id_estado,
+            id_referencia_banco: fila.id_referencia_banco,
+            nota: fila.nota,
+            fecha_creacion: fila.fecha_archivado,
+          }),
+        );
+        const respuestas = await this.buildDetailedResponses(
+          Array.from(transacciones.values()),
+          idUsuario,
+          detalles,
+        );
+        return respuestas.map((respuesta) => ({ ...respuesta, ciclo }));
+      }),
+    );
+
+    return ciclos.flat().sort((left, right) => right.ciclo - left.ciclo);
   }
 
   async findRecordatoriosPendientes(
@@ -474,7 +600,14 @@ export class TransaccionesService {
     if (!response) {
       throw new NotFoundException(`La transaccion con id ${id} no existe`);
     }
-    return response;
+    const historial = await this.findHistorial(idUsuario, id);
+
+    return {
+      ...response,
+      // El detalle se arma como lo ve el dueno, pero quien consulta puede no serlo.
+      es_propietario: transaccion.id_usuario === idUsuario,
+      ciclos_historial: historial.length,
+    };
   }
 
   async update(
@@ -686,6 +819,9 @@ export class TransaccionesService {
       monto: number;
     }> = [];
 
+    let ultimaCuotaPagada = false;
+    let deudaCancelada = false;
+
     this.validateApplyPagosRequest(applyPagosDto);
 
     await this.dataSource.transaction(async (manager) => {
@@ -835,6 +971,24 @@ export class TransaccionesService {
       visibleTransaccion.transaccion.fecha_ultimo_pago = fechaUltimoPagoActual;
 
       await manager.save(Transaccion, visibleTransaccion.transaccion);
+      ultimaCuotaPagada =
+        visibleTransaccion.transaccion.id_tipo_transaccion === 1 &&
+        this.resolveCuotasRenovables(
+          visibleTransaccion.transaccion,
+          detallesActualizados,
+          estadoPagado.id_estado,
+        ).todasPagadas;
+      deudaCancelada =
+        visibleTransaccion.transaccion.id_tipo_transaccion === 1 &&
+        notificacionesCobro.length > 0 &&
+        notificacionesCobro.every(({ id_participante }) =>
+          this.isDeudaEnCuotasCancelada(
+            detallesActualizados.filter(
+              (detalle) => detalle.id_participante === id_participante,
+            ),
+            estadoPagado.id_estado,
+          ),
+        );
     });
 
     await this.notificacionesService.createCobroIngresadoNotificationsSafely({
@@ -846,7 +1000,9 @@ export class TransaccionesService {
     });
 
     if (
-      visibleTransaccion.transaccion.pagocompartido &&
+      (visibleTransaccion.transaccion.pagocompartido ||
+        ultimaCuotaPagada ||
+        deudaCancelada) &&
       visibleTransaccion.transaccion.id_usuario !== idUsuario
     ) {
       await this.notificacionesService.createPagoRecibidoNotificationsSafely({
@@ -855,6 +1011,8 @@ export class TransaccionesService {
         idTransaccion: id,
         descripcion: visibleTransaccion.transaccion.descripcion,
         fecha: visibleTransaccion.transaccion.fecha,
+        ultimaCuotaPagada,
+        deudaCancelada,
         detalles: notificacionesCobro.map((detalle) => ({
           id_participante: detalle.id_participante,
           monto: detalle.monto,
@@ -1096,6 +1254,241 @@ export class TransaccionesService {
     });
 
     return this.findOneDetailed(id, idUsuario);
+  }
+
+  /**
+   * Renueva un gasto totalmente pagado conservando su id: mueve las cuotas pagadas
+   * al historial y crea cuotas nuevas desde la 1 para las mismas personas. En pagos
+   * variables las cuotas nuevas nacen en 0.00. Todo ocurre en una sola transaccion.
+   */
+  async renovarCuotas(
+    id: number,
+    renovarCuotasDto: RenovarCuotasDto,
+    idUsuario: number,
+  ): Promise<TransaccionResponse> {
+    await this.ensureNotAdmin(idUsuario);
+    // Valida que exista y pertenezca al usuario.
+    await this.findOwnedTransaccion(id, idUsuario);
+
+    const [estadoPendiente, estadoPagado] = await Promise.all([
+      this.findEstadoByFlagAndName("T", "PENDIENTE"),
+      this.findEstadoByFlagAndName("T", "PAGADO"),
+    ]);
+    const fechas = renovarCuotasDto.fechas
+      .map((fecha) => fecha.slice(0, 10))
+      .sort();
+
+    if (new Set(fechas).size !== fechas.length) {
+      throw new BadRequestException("Las fechas de las cuotas no se pueden repetir");
+    }
+
+    const montos = new Map(
+      (renovarCuotasDto.montos ?? []).map((item) => [
+        item.id_participante,
+        item.monto,
+      ]),
+    );
+
+    const { transaccion, detalles } = await this.dataSource.transaction(
+      async (manager) => {
+        // Se bloquea y se relee: un doble clic no debe renovar dos veces.
+        const transaccion = await manager.findOne(Transaccion, {
+          where: { id_transaccion: id, id_usuario: idUsuario },
+          lock: { mode: "pessimistic_write" },
+        });
+
+        if (!transaccion) {
+          throw new NotFoundException(`La transaccion con id ${id} no existe`);
+        }
+
+        if (
+          this.isTransaccionAnulada(transaccion) ||
+          transaccion.id_tipo_transaccion !== 1
+        ) {
+          throw new BadRequestException(
+            "Solo puedes crear mas cuotas en gastos que no esten anulados",
+          );
+        }
+
+        const esVariable = transaccion.id_tipo_cuota === TIPO_CUOTA_VARIABLE_ID;
+        const existentes = await manager.find(DetalleTransaccion, {
+          where: { id_transaccion: id },
+          order: { numero_cuota: "ASC", id: "ASC" },
+        });
+        const {
+          renovables: pagadas,
+          conservadas,
+          todasPagadas,
+        } = this.resolveCuotasRenovables(
+          transaccion,
+          existentes,
+          estadoPagado.id_estado,
+        );
+
+        if (!todasPagadas) {
+          throw new BadRequestException(
+            "Solo puedes crear mas cuotas cuando todas las cuotas actuales esten pagadas",
+          );
+        }
+
+        const ultimaPorPersona = new Map(
+          pagadas.map((detalle) => [detalle.id_participante, detalle]),
+        );
+
+        if (
+          !esVariable &&
+          Array.from(ultimaPorPersona.keys()).some(
+            (idParticipante) => !montos.has(idParticipante),
+          )
+        ) {
+          throw new BadRequestException(
+            "Falta el monto de la cuota de uno de los participantes",
+          );
+        }
+
+        const idsConservadas = new Set(conservadas.map((detalle) => detalle.id));
+        const idsArchivar = existentes
+          .map((detalle) => detalle.id)
+          .filter((idDetalle) => !idsConservadas.has(idDetalle));
+        const archivadas = (await manager.query(ARCHIVAR_CUOTAS_SQL, [
+          id,
+          idsArchivar,
+        ])) as unknown[];
+
+        if (archivadas.length !== idsArchivar.length) {
+          throw new BadRequestException(
+            "No se pudo guardar el historial completo. No se hizo ningun cambio",
+          );
+        }
+
+        await manager.delete(DetalleTransaccion, { id: In(idsArchivar) });
+
+        for (const detalle of conservadas) {
+          detalle.fecha_programada = fechas[0];
+          await manager.save(DetalleTransaccion, detalle);
+        }
+
+        const nuevas = Array.from(ultimaPorPersona.values()).flatMap((ultima) =>
+          fechas.map((fecha, index) =>
+            manager.create(DetalleTransaccion, {
+              id_usuario: ultima.id_usuario,
+              id_transaccion: id,
+              fecha_pago: null,
+              fecha_programada: fecha,
+              // Es un cargo futuro: no genera intereses antes de su propia fecha.
+              fecha_inicio_interes: fecha,
+              interes_acumulado: this.toNumericString(0),
+              interes_pagado: this.toNumericString(0),
+              interes_pendiente: this.toNumericString(0),
+              fecha_ultimo_calculo: null,
+              dias_interes: 0,
+              id_participante: ultima.id_participante,
+              id_usuario_relacionado: ultima.id_usuario_relacionado,
+              monto: this.toNumericString(
+                esVariable ? 0 : montos.get(ultima.id_participante)!,
+              ),
+              monto_pagado: this.toNumericString(0),
+              numero_cuota: index + 1,
+              total_cuotas: fechas.length,
+              id_tipo_transaccion: ultima.id_tipo_transaccion,
+              id_metodo_pago: ultima.id_metodo_pago,
+              id_estado: estadoPendiente.id_estado,
+              nota: ultima.nota ?? null,
+            }),
+          ),
+        );
+        const guardadas = await manager.save(DetalleTransaccion, nuevas);
+        const total = this.toNumericString(
+          this.centsToAmount(
+            guardadas.reduce(
+              (sum, detalle) => sum + this.toCents(Number(detalle.monto)),
+              0,
+            ),
+          ),
+        );
+
+        transaccion.fecha = fechas[0];
+        transaccion.monto = total;
+        transaccion.saldo_pendiente = total;
+        transaccion.intereses = this.toNumericString(0);
+        transaccion.id_estado = estadoPendiente.id_estado;
+        transaccion.fecha_ultimo_pago = null;
+        await manager.save(Transaccion, transaccion);
+
+        return { transaccion, detalles: [...conservadas, ...guardadas] };
+      },
+    );
+
+    await this.notificacionesService.syncPagoAsignadoNotificationsSafely({
+      idUsuarioOrigen: idUsuario,
+      idTransaccion: id,
+      descripcion: transaccion.descripcion,
+      fecha: transaccion.fecha,
+      pagoVariable: transaccion.id_tipo_cuota === TIPO_CUOTA_VARIABLE_ID,
+      detalles,
+    });
+
+    return this.findOneDetailed(id, idUsuario);
+  }
+
+  /**
+   * Separa las cuotas activas que se renuevan de las que se quedan. En pagos fijos el
+   * titular sin participacion solo tiene una cuota en 0.00: no es un pago, asi que se
+   * conserva y no impide que la transaccion este completa.
+   */
+  private resolveCuotasRenovables(
+    transaccion: Transaccion,
+    detalles: DetalleTransaccion[],
+    estadoPagadoId: number,
+  ): {
+    renovables: DetalleTransaccion[];
+    conservadas: DetalleTransaccion[];
+    todasPagadas: boolean;
+  } {
+    const activas = detalles.filter((detalle) => !this.isDetalleAnulado(detalle));
+    const idsConMonto = new Set(
+      activas
+        .filter((detalle) => this.toCents(Number(detalle.monto)) > 0)
+        .map((detalle) => detalle.id_participante),
+    );
+    const participa = (detalle: DetalleTransaccion): boolean =>
+      transaccion.id_tipo_cuota === TIPO_CUOTA_VARIABLE_ID ||
+      idsConMonto.has(detalle.id_participante);
+    const renovables = activas.filter(participa);
+
+    return {
+      renovables,
+      conservadas: activas.filter((detalle) => !participa(detalle)),
+      todasPagadas:
+        idsConMonto.size > 0 &&
+        renovables.every(
+          (detalle) =>
+            detalle.id_estado === estadoPagadoId &&
+            this.getSaldoPendienteCentavos(detalle) === 0,
+        ),
+    };
+  }
+
+  /**
+   * El participante pago todas sus cuotas y eran mas de una. Se cuentan fechas y no
+   * filas: un pago parcial divide un pago unico en dos filas con la misma fecha.
+   */
+  private isDeudaEnCuotasCancelada(
+    detallesParticipante: DetalleTransaccion[],
+    estadoPagadoId: number,
+  ): boolean {
+    const activas = detallesParticipante.filter(
+      (detalle) => !this.isDetalleAnulado(detalle),
+    );
+
+    return (
+      new Set(activas.map((detalle) => detalle.fecha_programada)).size > 1 &&
+      activas.every(
+        (detalle) =>
+          detalle.id_estado === estadoPagadoId &&
+          this.getSaldoPendienteCentavos(detalle) === 0,
+      )
+    );
   }
 
   private async splitDetalleAfterPartialPayment(

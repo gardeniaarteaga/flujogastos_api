@@ -3,6 +3,7 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 
 import { ensureParticipantesCuentaSchema } from '../participantes/participante-cuenta.util';
+import { HISTORIAL_TRANSACCIONES_DDL } from './historial-transacciones.sql';
 
 @Injectable()
 export class TransaccionesSchemaBootstrapService implements OnModuleInit {
@@ -345,5 +346,9 @@ export class TransaccionesSchemaBootstrapService implements OnModuleInit {
         AND NOT participante.es_titular
         AND participante.id_usuario_cuenta IS NOT NULL
     `);
+
+    for (const sql of HISTORIAL_TRANSACCIONES_DDL) {
+      await this.dataSource.query(sql);
+    }
   }
 }

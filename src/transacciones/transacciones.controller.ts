@@ -15,6 +15,7 @@ import { AmpliarCuotasDto } from './dto/ampliar-cuotas.dto';
 import { ApplyPagosMasivosDto } from './dto/apply-pagos-masivos.dto';
 import { ApplyPagosTransaccionDto } from './dto/apply-pagos-transaccion.dto';
 import { CreateTransaccionDto } from './dto/create-transaccion.dto';
+import { RenovarCuotasDto } from './dto/renovar-cuotas.dto';
 import { TransaccionesService } from './transacciones.service';
 import { UpdateTransaccionDto } from './dto/update-transaccion.dto';
 
@@ -26,9 +27,11 @@ export class TransaccionesController {
   findAll(
     @Headers('x-user-id') authenticatedUserId?: string,
     @Query('id_usuario') idUsuario?: string,
+    @Query('incluir_historial') incluirHistorial?: string,
   ) {
     return this.transaccionesService.findAll(
       this.resolveIdUsuario(authenticatedUserId, idUsuario),
+      incluirHistorial === 'true',
     );
   }
 
@@ -39,6 +42,18 @@ export class TransaccionesController {
   ) {
     return this.transaccionesService.findRecordatoriosPendientes(
       this.resolveIdUsuario(authenticatedUserId, idUsuario),
+    );
+  }
+
+  @Get(':id/historial')
+  findHistorial(
+    @Param('id', ParseIntPipe) id: number,
+    @Headers('x-user-id') authenticatedUserId?: string,
+    @Query('id_usuario') idUsuario?: string,
+  ) {
+    return this.transaccionesService.findHistorial(
+      this.resolveIdUsuario(authenticatedUserId, idUsuario),
+      id,
     );
   }
 
@@ -128,6 +143,20 @@ export class TransaccionesController {
     return this.transaccionesService.ampliarCuotas(
       id,
       ampliarCuotasDto,
+      this.resolveIdUsuario(authenticatedUserId, idUsuario),
+    );
+  }
+
+  @Patch(':id/renovar-cuotas')
+  renovarCuotas(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() renovarCuotasDto: RenovarCuotasDto,
+    @Headers('x-user-id') authenticatedUserId?: string,
+    @Query('id_usuario') idUsuario?: string,
+  ) {
+    return this.transaccionesService.renovarCuotas(
+      id,
+      renovarCuotasDto,
       this.resolveIdUsuario(authenticatedUserId, idUsuario),
     );
   }

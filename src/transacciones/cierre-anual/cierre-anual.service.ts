@@ -203,35 +203,64 @@ const candidatasCte = (filtroUsuario = ''): string => `
 
 /**
  * Agrupacion que se guarda en consolidado_anual_participantes.
- * `fuente` es la tabla/CTE con la columna id_transaccion. Usa $1 = anio.
+ * `origen` define las tablas t (transaccion) y d (cuota). Usa $1 = anio.
  * La vista previa y el cierre usan exactamente la misma consulta.
  */
 const CANDIDATAS_CTE = candidatasCte();
 
 /**
- * Reporte anual: TODAS las transacciones no anuladas del anio (pagadas o no)
- * visibles para el usuario $2: las suyas y las de otros donde participa como
- * usuario vinculado. Asi "Gastado" suma todas las cuotas y "Capital pagado"
- * solo lo efectivamente pagado. Parametros: $1 = anio, $2 = id_usuario.
+ * Reporte anual: TODAS las transacciones no anuladas del anio (pagadas o no), mas los
+ * ciclos ya pagados que estan en historial_transacciones. "Gastado" suma todas las
+ * cuotas y "Capital pagado" solo lo efectivamente pagado. `clave` une cada cuota con
+ * su transaccion o con su ciclo del historial. Las cuotas visibles para el usuario se
+ * filtran con CUOTA_VISIBLE_USUARIO. Parametros: $1 = anio, $2 = id_usuario.
  */
 const REPORTE_USUARIO_CTE = `
-  candidatas AS (
-    SELECT t.id_transaccion
+  transacciones_reporte AS (
+    SELECT
+      'T' || t.id_transaccion AS clave,
+      t.id_transaccion, t.id_usuario, t.fecha, t.descripcion, t.comentario,
+      t.id_categoria, t.id_tipo_transaccion
     FROM transacciones t
     WHERE t.fecha >= make_date($1::int, 1, 1)
       AND t.fecha <  make_date($1::int + 1, 1, 1)
       AND t.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
       AND COALESCE(t.id_estado_registro, 0) <> ${ESTADO_REGISTRO_ANULADO_ID}
-      AND (
-            t.id_usuario = $2::int
-         OR EXISTS (
-              SELECT 1
-              FROM detalle_transacciones dr
-              WHERE dr.id_transaccion = t.id_transaccion
-                AND dr.id_usuario_relacionado = $2::int
-            )
-      )
+    UNION ALL
+    SELECT DISTINCT
+      'H' || h.id_transaccion || '-' || h.ciclo,
+      h.id_transaccion, h.id_usuario, h.fecha, h.descripcion, h.comentario,
+      h.id_categoria, h.id_tipo_transaccion
+    FROM historial_transacciones h
+    WHERE h.fecha >= make_date($1::int, 1, 1)
+      AND h.fecha <  make_date($1::int + 1, 1, 1)
+  ),
+  detalle_reporte AS (
+    SELECT
+      'T' || d.id_transaccion AS clave,
+      d.id, d.id_participante, d.id_usuario_relacionado, d.id_tipo_transaccion,
+      d.id_metodo_pago, d.id_estado, d.numero_cuota, d.total_cuotas, d.fecha_pago,
+      d.monto, d.monto_pagado, d.interes_acumulado, d.interes_pagado
+    FROM detalle_transacciones d
+    UNION ALL
+    SELECT
+      'H' || h.id_transaccion || '-' || h.ciclo,
+      -h.id_historial, h.id_participante, h.id_usuario_relacionado, h.id_tipo_detalle,
+      h.id_metodo_pago, h.id_estado, h.numero_cuota, h.total_cuotas, h.fecha_pago,
+      h.monto, h.monto_pagado, h.interes_acumulado, h.interes_pagado
+    FROM historial_transacciones h
   )
+`;
+
+/** Tablas `t` y `d` de cada consulta: datos vivos (cierre) o con historial (reporte). */
+const origenCierre = (fuente: string): string => `
+  ${fuente} c
+  JOIN transacciones t          ON t.id_transaccion = c.id_transaccion
+  JOIN detalle_transacciones d  ON d.id_transaccion = t.id_transaccion
+`;
+const ORIGEN_REPORTE = `
+  transacciones_reporte t
+  JOIN detalle_reporte d        ON d.clave = t.clave
 `;
 
 /**
@@ -240,7 +269,7 @@ const REPORTE_USUARIO_CTE = `
  */
 const CUOTA_VISIBLE_USUARIO = `(t.id_usuario = $2::int OR d.id_usuario_relacionado = $2::int)`;
 
-const resumenSql = (fuente: string, filtroCuota = ''): string => `
+const resumenSql = (origen: string, filtroCuota = ''): string => `
   SELECT
     $1::int                                               AS anio,
     t.id_usuario,
@@ -260,9 +289,7 @@ const resumenSql = (fuente: string, filtroCuota = ''): string => `
     SUM(COALESCE(d.interes_acumulado, 0))                 AS intereses_generados,
     SUM(COALESCE(d.interes_pagado, 0))                    AS intereses_pagados,
     SUM(COALESCE(d.monto_pagado, 0) + COALESCE(d.interes_pagado, 0)) AS total_pagado
-  FROM ${fuente} c
-  JOIN transacciones t          ON t.id_transaccion = c.id_transaccion
-  JOIN detalle_transacciones d  ON d.id_transaccion = t.id_transaccion
+  FROM ${origen}
   LEFT JOIN participantes p     ON p.id_participante = d.id_participante
   LEFT JOIN metodos_pago mp     ON mp.id_metodo = d.id_metodo_pago
   LEFT JOIN tipo_transaccion tt ON tt.id_tipo = t.id_tipo_transaccion
@@ -309,7 +336,7 @@ export class CierreAnualService implements OnModuleInit {
         params,
       ) as Promise<RawRow[]>,
       this.dataSource.query(
-        `WITH ${CANDIDATAS_CTE} ${resumenSql('candidatas')}`,
+        `WITH ${CANDIDATAS_CTE} ${resumenSql(origenCierre('candidatas'))}`,
         params,
       ) as Promise<RawRow[]>,
       this.dataSource.query(
@@ -413,7 +440,7 @@ export class CierreAnualService implements OnModuleInit {
 
       // 4) Datos para el reporte, antes de borrar.
       const resumen = this.sortItems(
-        ((await manager.query(resumenSql('tmp_cierre_anual'), [anio])) as RawRow[]).map((row) =>
+        ((await manager.query(resumenSql(origenCierre('tmp_cierre_anual')), [anio])) as RawRow[]).map((row) =>
           this.mapItem(row),
         ),
       );
@@ -435,7 +462,7 @@ export class CierreAnualService implements OnModuleInit {
           r.id_usuario_relacionado, r.id_tipo_transaccion, r.nombre_tipo_transaccion,
           r.id_metodo_pago, r.nombre_metodo_pago, r.cantidad_transacciones, r.cantidad_cuotas,
           r.monto_gastado, r.monto_pagado, r.intereses_generados, r.intereses_pagados, r.total_pagado
-        FROM (${resumenSql('tmp_cierre_anual')}) r
+        FROM (${resumenSql(origenCierre('tmp_cierre_anual'))}) r
         ON CONFLICT (anio, id_usuario, id_participante, id_tipo_transaccion, id_metodo_pago)
         DO UPDATE SET
           cantidad_transacciones = consolidado_anual_participantes.cantidad_transacciones + EXCLUDED.cantidad_transacciones,
@@ -552,25 +579,21 @@ export class CierreAnualService implements OnModuleInit {
         SELECT
           COUNT(DISTINCT t.id_transaccion)::int AS transacciones,
           COUNT(*)::int                         AS cuotas
-        FROM candidatas c
-        JOIN transacciones t         ON t.id_transaccion = c.id_transaccion
-        JOIN detalle_transacciones d ON d.id_transaccion = t.id_transaccion
+        FROM ${ORIGEN_REPORTE}
         WHERE d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
           AND ${CUOTA_VISIBLE_USUARIO}
         `,
         params,
       ) as Promise<RawRow[]>,
       this.dataSource.query(
-        `WITH ${REPORTE_USUARIO_CTE} ${resumenSql('candidatas', CUOTA_VISIBLE_USUARIO)}`,
+        `WITH ${REPORTE_USUARIO_CTE} ${resumenSql(ORIGEN_REPORTE, CUOTA_VISIBLE_USUARIO)}`,
         params,
       ) as Promise<RawRow[]>,
       this.dataSource.query(
         `
         WITH ${REPORTE_USUARIO_CTE}
-        SELECT d.id_metodo_pago, COUNT(DISTINCT d.id_transaccion)::int AS transacciones
-        FROM candidatas c
-        JOIN transacciones t         ON t.id_transaccion = c.id_transaccion
-        JOIN detalle_transacciones d ON d.id_transaccion = t.id_transaccion
+        SELECT d.id_metodo_pago, COUNT(DISTINCT t.id_transaccion)::int AS transacciones
+        FROM ${ORIGEN_REPORTE}
         WHERE d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
           AND ${CUOTA_VISIBLE_USUARIO}
         GROUP BY d.id_metodo_pago
@@ -581,10 +604,8 @@ export class CierreAnualService implements OnModuleInit {
         `
         WITH ${REPORTE_USUARIO_CTE}
         SELECT t.id_usuario, d.id_participante,
-               COUNT(DISTINCT d.id_transaccion)::int AS transacciones
-        FROM candidatas c
-        JOIN transacciones t         ON t.id_transaccion = c.id_transaccion
-        JOIN detalle_transacciones d ON d.id_transaccion = t.id_transaccion
+               COUNT(DISTINCT t.id_transaccion)::int AS transacciones
+        FROM ${ORIGEN_REPORTE}
         WHERE d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
           AND ${CUOTA_VISIBLE_USUARIO}
         GROUP BY t.id_usuario, d.id_participante
@@ -659,9 +680,7 @@ export class CierreAnualService implements OnModuleInit {
         COALESCE(d.interes_acumulado, 0)       AS intereses_generados,
         COALESCE(d.interes_pagado, 0)          AS intereses_pagados,
         COALESCE(d.monto_pagado, 0) + COALESCE(d.interes_pagado, 0) AS total_pagado
-      FROM candidatas c
-      JOIN transacciones t          ON t.id_transaccion = c.id_transaccion
-      JOIN detalle_transacciones d  ON d.id_transaccion = t.id_transaccion
+      FROM ${esReporte ? ORIGEN_REPORTE : origenCierre('candidatas')}
       LEFT JOIN categorias cat      ON cat.id_categoria = t.id_categoria
       WHERE d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
         AND t.id_usuario = $3

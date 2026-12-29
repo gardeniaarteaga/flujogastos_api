@@ -295,10 +295,30 @@ export class EstadoCuentaService {
       )
       .getRawOne<{ total: string }>();
 
+    // Ciclos ya pagados de transacciones renovadas (sus cuotas estan en el historial).
+    const [historial] = (await this.estadoCuentaRepository.query(
+      `
+      WITH ciclos AS (
+        SELECT DISTINCT id_transaccion, ciclo, monto_transaccion, intereses_transaccion
+        FROM historial_transacciones
+        WHERE id_metodo_transaccion = $1 AND id_usuario = $2
+          AND fecha BETWEEN $3 AND $4
+      )
+      SELECT
+        (SELECT COALESCE(SUM(c.monto_transaccion), 0) FROM ciclos c) AS compras,
+        (SELECT COALESCE(SUM(c.intereses_transaccion), 0) FROM ciclos c) AS intereses,
+        (SELECT COALESCE(SUM(h.monto_pagado), 0)
+           FROM historial_transacciones h
+          WHERE h.id_metodo_pago = $1 AND h.id_usuario = $2
+            AND h.fecha_pago BETWEEN $3 AND $4) AS pagos
+      `,
+      [idMetodoPago, idUsuario, fechaInicio, fechaFin],
+    )) as Array<{ compras: string; intereses: string; pagos: string }>;
+
     return {
-      compras: Number(comprasResult?.total ?? 0),
-      pagos: Number(pagosResult?.total ?? 0),
-      intereses: Number(comprasResult?.intereses ?? 0),
+      compras: Number(comprasResult?.total ?? 0) + Number(historial?.compras ?? 0),
+      pagos: Number(pagosResult?.total ?? 0) + Number(historial?.pagos ?? 0),
+      intereses: Number(comprasResult?.intereses ?? 0) + Number(historial?.intereses ?? 0),
     };
   }
 

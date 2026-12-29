@@ -1,7 +1,9 @@
 import {
   BadRequestException,
   Controller,
+  Delete,
   Get,
+  Headers,
   Param,
   ParseIntPipe,
   Patch,
@@ -25,6 +27,29 @@ export class NotificacionesController {
     );
   }
 
+  @Get('acciones-pendientes')
+  findAccionesPendientes(@Query('id_usuario') idUsuario?: string) {
+    return this.notificacionesService.findAccionesPendientes(
+      this.parseIdUsuario(idUsuario),
+    );
+  }
+
+  /** Total de leidas de todos los usuarios (solo administrador). */
+  @Get('leidas/total')
+  countLeidas(@Headers('x-user-id') idUsuarioSesion?: string) {
+    return this.notificacionesService.countLeidas(
+      this.parseIdUsuarioSesion(idUsuarioSesion),
+    );
+  }
+
+  /** Borra las leidas de todos los usuarios (solo administrador). Irreversible. */
+  @Delete('leidas')
+  deleteLeidas(@Headers('x-user-id') idUsuarioSesion?: string) {
+    return this.notificacionesService.deleteLeidas(
+      this.parseIdUsuarioSesion(idUsuarioSesion),
+    );
+  }
+
   @Patch('marcar-todas')
   markAllAsRead(@Query('id_usuario') idUsuario?: string) {
     return this.notificacionesService.markAllAsRead(this.parseIdUsuario(idUsuario));
@@ -39,6 +64,15 @@ export class NotificacionesController {
       id,
       this.parseIdUsuario(idUsuario),
     );
+  }
+
+  /** Sin valor por defecto: el 1 de parseIdUsuario podria ser un administrador. */
+  private parseIdUsuarioSesion(idUsuario?: string): number {
+    if (!idUsuario?.trim()) {
+      throw new BadRequestException('Falta el usuario de la sesion');
+    }
+
+    return this.parseIdUsuario(idUsuario);
   }
 
   private parseIdUsuario(idUsuario?: string): number {

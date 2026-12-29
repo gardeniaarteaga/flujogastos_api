@@ -238,7 +238,11 @@ export class FormasPagoService {
          COUNT(*) FILTER (
            WHERE COALESCE(monto_pagado, 0) + COALESCE(interes_pagado, 0) > 0
          )::int AS pagadas
-       FROM detalle_transacciones
+       FROM (
+         SELECT id_metodo_pago, monto_pagado, interes_pagado FROM detalle_transacciones
+         UNION ALL
+         SELECT id_metodo_pago, monto_pagado, interes_pagado FROM historial_transacciones
+       ) AS cuotas
        WHERE id_metodo_pago = $1`,
       [idMetodo],
     );

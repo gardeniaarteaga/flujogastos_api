@@ -1,4 +1,5 @@
 import {
+  ForbiddenException,
   Injectable,
   NotFoundException,
   OnModuleInit,
@@ -6,6 +7,7 @@ import {
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, In, Repository } from 'typeorm';
 
+import { listAdminUserIds } from '../common/admin-visibility.util';
 import { Participante } from '../participantes/entities/participante.entity';
 import { Usuario } from '../usuarios/entities/usuario.entity';
 import { Notificacion } from './entities/notificacion.entity';
@@ -13,6 +15,8 @@ import { Notificacion } from './entities/notificacion.entity';
 const NOTIFICACION_TIPO_PAGO_ASIGNADO = 'PAGO_ASIGNADO';
 const NOTIFICACION_TIPO_COBRO_INGRESADO = 'COBRO_INGRESADO';
 const NOTIFICACION_TIPO_PAGO_RECIBIDO = 'PAGO_RECIBIDO';
+const NOTIFICACION_TIPO_DEUDA_CANCELADA = 'DEUDA_CANCELADA';
+const TITULO_ULTIMA_CUOTA_PAGADA = 'Ultima cuota pagada';
 
 type NotificacionResponse = {
   id_notificacion: number;
@@ -66,6 +70,10 @@ type PagoRecibidoNotificationInput = {
   idTransaccion: number;
   descripcion: string | null;
   fecha: string;
+  /** Con este pago la transaccion quedo sin cuotas pendientes. */
+  ultimaCuotaPagada?: boolean;
+  /** Con este pago el participante termino de pagar todas sus cuotas (mas de una). */
+  deudaCancelada?: boolean;
   detalles: Array<{
     id_participante: number;
     monto: string | number;
@@ -118,6 +126,25 @@ export class NotificacionesService implements OnModuleInit {
     };
   }
 
+  /** Avisos sin leer de ultima cuota pagada: el titular debe finalizar o crear mas cuotas. */
+  async findAccionesPendientes(
+    idUsuario: number,
+  ): Promise<Array<{ id_notificacion: number; id_transaccion: number }>> {
+    await this.ensureSchemaReady();
+
+    const pendientes = { id_usuario_destino: idUsuario, leida: false };
+    const avisos = await this.notificacionesRepository.find({
+      where: [
+        { ...pendientes, tipo: NOTIFICACION_TIPO_DEUDA_CANCELADA },
+        { ...pendientes, titulo: TITULO_ULTIMA_CUOTA_PAGADA },
+      ],
+    });
+
+    return avisos.flatMap(({ id_notificacion, id_transaccion }) =>
+      id_transaccion === null ? [] : [{ id_notificacion, id_transaccion }],
+    );
+  }
+
   async markAllAsRead(idUsuario: number): Promise<MarkAllAsReadResponse> {
     await this.ensureSchemaReady();
 
@@ -147,6 +174,46 @@ export class NotificacionesService implements OnModuleInit {
       ),
       fecha_leida: readAt,
     };
+  }
+
+  /**
+   * Limpieza silenciosa al calcular intereses: borra las leidas de TODOS los usuarios,
+   * sin importar quien la ejecute. Un fallo aqui nunca afecta el calculo.
+   */
+  async deleteLeidasSafely(): Promise<void> {
+    try {
+      await this.ensureSchemaReady();
+      await this.notificacionesRepository.delete({ leida: true });
+    } catch (error) {
+      console.error('No se pudieron borrar las notificaciones leidas', error);
+    }
+  }
+
+  /** Notificaciones leidas de todos los usuarios. Solo administrador. */
+  async countLeidas(idUsuario: number): Promise<{ total: number }> {
+    await this.ensureSchemaReady();
+    await this.ensureAdmin(idUsuario);
+
+    return { total: await this.notificacionesRepository.countBy({ leida: true }) };
+  }
+
+  /** Borra las leidas de TODOS los usuarios; las no leidas no se tocan. Irreversible. */
+  async deleteLeidas(idUsuario: number): Promise<{ eliminadas: number }> {
+    await this.ensureSchemaReady();
+    await this.ensureAdmin(idUsuario);
+
+    const result = await this.notificacionesRepository.delete({ leida: true });
+    return { eliminadas: result.affected ?? 0 };
+  }
+
+  private async ensureAdmin(idUsuario: number): Promise<void> {
+    const adminIds = await listAdminUserIds(this.notificacionesRepository);
+
+    if (!adminIds.includes(idUsuario)) {
+      throw new ForbiddenException(
+        'Solo el administrador puede borrar las notificaciones leidas',
+      );
+    }
   }
 
   async markAsRead(
@@ -438,7 +505,10 @@ export class NotificacionesService implements OnModuleInit {
       id_transaccion: input.idTransaccion,
       id_usuario_destino: input.idUsuarioDestino,
       id_usuario_origen: input.idUsuarioOrigen,
-      tipo: NOTIFICACION_TIPO_PAGO_RECIBIDO,
+      // Un pago normal no borra un aviso previo de deuda cancelada.
+      tipo: input.deudaCancelada
+        ? In([NOTIFICACION_TIPO_PAGO_RECIBIDO, NOTIFICACION_TIPO_DEUDA_CANCELADA])
+        : NOTIFICACION_TIPO_PAGO_RECIBIDO,
     });
 
     const participantes = await manager.find(Participante, {
@@ -476,13 +546,28 @@ export class NotificacionesService implements OnModuleInit {
       id_usuario_destino: input.idUsuarioDestino,
       id_usuario_origen: input.idUsuarioOrigen,
       id_transaccion: input.idTransaccion,
-      tipo: NOTIFICACION_TIPO_PAGO_RECIBIDO,
-      titulo: 'Pago recibido',
-      mensaje: this.buildPagoRecibidoMessage(
-        referenciaTransaccion,
-        participantesPagadores,
-        montoCentavos,
-      ),
+      tipo: input.deudaCancelada
+        ? NOTIFICACION_TIPO_DEUDA_CANCELADA
+        : NOTIFICACION_TIPO_PAGO_RECIBIDO,
+      titulo: input.deudaCancelada
+        ? 'Deuda cancelada'
+        : input.ultimaCuotaPagada
+          ? TITULO_ULTIMA_CUOTA_PAGADA
+          : 'Pago recibido',
+      mensaje: input.deudaCancelada
+        ? this.buildDeudaCanceladaMessage(
+            referenciaTransaccion,
+            participantesPagadores,
+            montoCentavos,
+          )
+        : this.buildPagoRecibidoMessage(
+            referenciaTransaccion,
+            participantesPagadores,
+            montoCentavos,
+          ) +
+          (input.ultimaCuotaPagada
+            ? ' Era la ultima cuota: abre este aviso para finalizar o crear mas cuotas.'
+            : ''),
       leida: false,
       fecha_leida: null,
     });
@@ -526,6 +611,17 @@ export class NotificacionesService implements OnModuleInit {
         : '';
 
     return `Se recibio un pago de $${monto}${participantesTexto} en ${referenciaTransaccion}.`;
+  }
+
+  private buildDeudaCanceladaMessage(
+    referenciaTransaccion: string,
+    participantes: Set<string>,
+    montoCentavos: number,
+  ): string {
+    const monto = this.centsToAmount(montoCentavos).toFixed(2);
+    const nombres = Array.from(participantes).join(', ') || 'El participante';
+
+    return `${nombres} pago su ultima cuota de ${referenciaTransaccion} ($${monto}).`;
   }
 
   private toResponse(notification: Notificacion): NotificacionResponse {
