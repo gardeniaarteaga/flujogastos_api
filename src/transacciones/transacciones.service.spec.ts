@@ -2034,6 +2034,150 @@ describe("TransaccionesService", () => {
     });
   });
 
+  describe("pasarAlTitular", () => {
+    const cuota = (extra: Partial<DetalleTransaccion>) =>
+      ({
+        id: 1,
+        id_participante: 30,
+        id_usuario_relacionado: 9,
+        id_tipo_transaccion: 2,
+        monto: "10.00",
+        monto_pagado: "0.00",
+        interes_pagado: "0.00",
+        fecha_pago: null,
+        fecha_programada: "2026-01-05",
+        numero_cuota: 1,
+        total_cuotas: 2,
+        id_metodo_pago: 6,
+        id_estado: 4,
+        id_referencia_banco: null,
+        nota: "x",
+        ...extra,
+      }) as DetalleTransaccion;
+
+    const setup = (
+      detalles: DetalleTransaccion[],
+      extra: Partial<Transaccion> = {},
+    ) => {
+      const transaccion = {
+        id_transaccion: 77,
+        monto: "20.00",
+        id_tipo_transaccion: 1,
+        id_tipo_cuota: 1,
+        id_estado: 4,
+        pagocompartido: true,
+        ...extra,
+      } as Transaccion;
+      const manager = {
+        save: jest.fn(async (_entity, value) => value),
+        find: jest.fn(async () => detalles),
+        findOne: jest.fn(async () => transaccion),
+        delete: jest.fn(),
+      };
+      const service = new TransaccionesService(
+        {
+          transaction: jest.fn(async (callback: any) => callback(manager)),
+        } as never,
+        ...(Array.from({ length: 9 }, () => createRepositoryMock()) as [
+          never, never, never, never, never, never, never, never, never,
+        ]),
+        { syncPagoAsignadoNotificationsSafely: jest.fn() } as never,
+      );
+      const internals = service as any;
+      jest.spyOn(internals, "ensureNotAdmin").mockResolvedValue(undefined);
+      jest.spyOn(internals, "findOneDetailed").mockResolvedValue({});
+      jest.spyOn(internals, "findOwnedTransaccion").mockResolvedValue({
+        titularParticipante: { id_participante: 20 },
+      });
+      return { service, manager, transaccion };
+    };
+
+    it("pasa todo conservando el pago y quita la cuota en 0.00 del titular", async () => {
+      const pagada = cuota({
+        id: 1,
+        monto_pagado: "10.00",
+        fecha_pago: "2026-01-04",
+        id_estado: 1,
+        id_referencia_banco: "REF1",
+      });
+      const pendiente = cuota({
+        id: 2,
+        fecha_programada: "2026-02-05",
+        numero_cuota: 2,
+      });
+      const vacia = cuota({
+        id: 9,
+        id_participante: 20,
+        id_tipo_transaccion: 1,
+        monto: "0.00",
+      });
+      const { service, manager, transaccion } = setup([vacia, pagada, pendiente]);
+
+      await service.pasarAlTitular(77, { ids_detalle: [1, 2] }, 1);
+
+      expect(pagada).toMatchObject({
+        id: 1,
+        id_participante: 20,
+        id_usuario_relacionado: null,
+        id_tipo_transaccion: 1,
+        monto: "10.00",
+        monto_pagado: "10.00",
+        fecha_pago: "2026-01-04",
+        id_estado: 1,
+        id_metodo_pago: 6,
+        id_referencia_banco: "REF1",
+        nota: null,
+      });
+      expect(pendiente).toMatchObject({ id_participante: 20, numero_cuota: 2 });
+      expect(manager.delete.mock.calls[0][1].id.value).toEqual([9]);
+      expect(transaccion).toMatchObject({ monto: "20.00", pagocompartido: false });
+    });
+
+    it("pasa una sola cuota y renumera a ambas personas", async () => {
+      const titular = cuota({
+        id: 9,
+        id_participante: 20,
+        id_tipo_transaccion: 1,
+        fecha_programada: "2026-02-05",
+        total_cuotas: 1,
+      });
+      const primera = cuota({ id: 1 });
+      const segunda = cuota({
+        id: 2,
+        fecha_programada: "2026-02-05",
+        numero_cuota: 2,
+      });
+      const { service, manager, transaccion } = setup([titular, primera, segunda]);
+
+      await service.pasarAlTitular(77, { ids_detalle: [1] }, 1);
+
+      expect(primera).toMatchObject({ id_participante: 20, numero_cuota: 1, total_cuotas: 2 });
+      expect(titular).toMatchObject({ numero_cuota: 2, total_cuotas: 2 });
+      expect(segunda).toMatchObject({
+        id_participante: 30,
+        id_usuario_relacionado: 9,
+        numero_cuota: 1,
+        total_cuotas: 1,
+        nota: "x",
+      });
+      expect(manager.delete).not.toHaveBeenCalled();
+      expect(transaccion.pagocompartido).toBe(true);
+    });
+
+    it.each([
+      ["cuotas que ya son del titular", { id_participante: 20 }, {}],
+      ["pagos variables", {}, { id_tipo_cuota: 2 }],
+      ["ingresos", {}, { id_tipo_transaccion: 2 }],
+    ])("rechaza %s", async (_caso, detalle, transaccion) => {
+      const { service, manager } = setup([cuota(detalle)], transaccion);
+
+      await expect(
+        service.pasarAlTitular(77, { ids_detalle: [1] }, 1),
+      ).rejects.toThrow();
+      expect(manager.save).not.toHaveBeenCalled();
+    });
+  });
+
   describe("renovarCuotas", () => {
     const cuota = (extra: Partial<DetalleTransaccion>) =>
       ({

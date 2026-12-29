@@ -25,6 +25,7 @@ import { ApplyPagosMasivosDto } from "./dto/apply-pagos-masivos.dto";
 import { ApplyPagosTransaccionDto } from "./dto/apply-pagos-transaccion.dto";
 import { ApplyCuotaActualizadaDto } from "./dto/apply-cuota-actualizada.dto";
 import { CuotaProgramadaDto } from "./dto/cuota-programada.dto";
+import { PasarAlTitularDto } from "./dto/pasar-al-titular.dto";
 import { RenovarCuotasDto } from "./dto/renovar-cuotas.dto";
 import { CreateTransaccionDto } from "./dto/create-transaccion.dto";
 import { UpdateTransaccionDto } from "./dto/update-transaccion.dto";
@@ -1425,6 +1426,135 @@ export class TransaccionesService {
       descripcion: transaccion.descripcion,
       fecha: transaccion.fecha,
       pagoVariable: transaccion.id_tipo_cuota === TIPO_CUOTA_VARIABLE_ID,
+      detalles,
+    });
+
+    return this.findOneDetailed(id, idUsuario);
+  }
+
+  /**
+   * Pasa cuotas de otros participantes al titular. Cada cuota conserva su registro
+   * (id, monto, fechas, pagos, estado, forma de pago y referencia): solo cambia la
+   * persona. El monto y el saldo de la transaccion no varian.
+   */
+  async pasarAlTitular(
+    id: number,
+    pasarAlTitularDto: PasarAlTitularDto,
+    idUsuario: number,
+  ): Promise<TransaccionResponse> {
+    await this.ensureNotAdmin(idUsuario);
+    const { titularParticipante } = await this.findOwnedTransaccion(id, idUsuario);
+    const idTitular = titularParticipante.id_participante;
+
+    const { transaccion, detalles } = await this.dataSource.transaction(
+      async (manager) => {
+        const transaccion = await manager.findOne(Transaccion, {
+          where: { id_transaccion: id, id_usuario: idUsuario },
+          lock: { mode: "pessimistic_write" },
+        });
+
+        if (!transaccion) {
+          throw new NotFoundException(`La transaccion con id ${id} no existe`);
+        }
+
+        if (
+          this.isTransaccionAnulada(transaccion) ||
+          transaccion.id_tipo_transaccion !== 1 ||
+          transaccion.id_tipo_cuota === TIPO_CUOTA_VARIABLE_ID
+        ) {
+          throw new BadRequestException(
+            "Solo puedes pasar pagos al titular en gastos fijos que no esten anulados",
+          );
+        }
+
+        const existentes = await manager.find(DetalleTransaccion, {
+          where: { id_transaccion: id },
+          order: { numero_cuota: "ASC", id: "ASC" },
+        });
+        const ids = new Set(pasarAlTitularDto.ids_detalle);
+        const seleccionadas = existentes.filter(
+          (detalle) =>
+            ids.has(detalle.id) &&
+            detalle.id_participante !== idTitular &&
+            !this.isDetalleAnulado(detalle),
+        );
+
+        if (seleccionadas.length !== ids.size) {
+          throw new BadRequestException(
+            "Algunas cuotas ya no pertenecen a un participante. Recarga la transaccion e intenta de nuevo",
+          );
+        }
+
+        const afectados = new Set([
+          idTitular,
+          ...seleccionadas.map((detalle) => detalle.id_participante),
+        ]);
+
+        for (const detalle of seleccionadas) {
+          detalle.id_participante = idTitular;
+          detalle.id_usuario_relacionado = null;
+          detalle.id_tipo_transaccion = DETALLE_TIPO_TRANSACCION_TITULAR_ID;
+          // El titular nunca guarda nota.
+          detalle.nota = null;
+        }
+
+        // El titular sin participacion tenia una cuota en 0.00 que ya no hace falta.
+        const sobrantes = existentes.filter(
+          (detalle) =>
+            detalle.id_participante === idTitular &&
+            !ids.has(detalle.id) &&
+            !this.isDetalleAnulado(detalle) &&
+            this.toCents(Number(detalle.monto)) === 0 &&
+            this.getMontoPagadoTotalCentavos(detalle) === 0,
+        );
+
+        if (sobrantes.length > 0) {
+          await manager.delete(DetalleTransaccion, {
+            id: In(sobrantes.map((detalle) => detalle.id)),
+          });
+        }
+
+        const detalles = existentes.filter(
+          (detalle) => !sobrantes.includes(detalle),
+        );
+        const activas = detalles.filter(
+          (detalle) => !this.isDetalleAnulado(detalle),
+        );
+
+        for (const idParticipante of afectados) {
+          const cuotas = activas
+            .filter((detalle) => detalle.id_participante === idParticipante)
+            .sort(
+              (left, right) =>
+                (left.fecha_programada ?? "").localeCompare(
+                  right.fecha_programada ?? "",
+                ) ||
+                left.numero_cuota - right.numero_cuota ||
+                left.id - right.id,
+            );
+
+          for (const [index, detalle] of cuotas.entries()) {
+            detalle.numero_cuota = index + 1;
+            detalle.total_cuotas = cuotas.length;
+            await manager.save(DetalleTransaccion, detalle);
+          }
+        }
+
+        transaccion.pagocompartido = activas.some(
+          (detalle) => detalle.id_participante !== idTitular,
+        );
+        await manager.save(Transaccion, transaccion);
+
+        return { transaccion, detalles };
+      },
+    );
+
+    await this.notificacionesService.syncPagoAsignadoNotificationsSafely({
+      idUsuarioOrigen: idUsuario,
+      idTransaccion: id,
+      descripcion: transaccion.descripcion,
+      fecha: transaccion.fecha,
+      pagoVariable: false,
       detalles,
     });
 

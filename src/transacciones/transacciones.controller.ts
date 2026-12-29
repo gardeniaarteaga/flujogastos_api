@@ -15,6 +15,7 @@ import { AmpliarCuotasDto } from './dto/ampliar-cuotas.dto';
 import { ApplyPagosMasivosDto } from './dto/apply-pagos-masivos.dto';
 import { ApplyPagosTransaccionDto } from './dto/apply-pagos-transaccion.dto';
 import { CreateTransaccionDto } from './dto/create-transaccion.dto';
+import { PasarAlTitularDto } from './dto/pasar-al-titular.dto';
 import { RenovarCuotasDto } from './dto/renovar-cuotas.dto';
 import { TransaccionesService } from './transacciones.service';
 import { UpdateTransaccionDto } from './dto/update-transaccion.dto';
@@ -157,6 +158,20 @@ export class TransaccionesController {
     return this.transaccionesService.renovarCuotas(
       id,
       renovarCuotasDto,
+      this.resolveIdUsuario(authenticatedUserId, idUsuario),
+    );
+  }
+
+  @Patch(':id/pasar-al-titular')
+  pasarAlTitular(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() pasarAlTitularDto: PasarAlTitularDto,
+    @Headers('x-user-id') authenticatedUserId?: string,
+    @Query('id_usuario') idUsuario?: string,
+  ) {
+    return this.transaccionesService.pasarAlTitular(
+      id,
+      pasarAlTitularDto,
       this.resolveIdUsuario(authenticatedUserId, idUsuario),
     );
   }
