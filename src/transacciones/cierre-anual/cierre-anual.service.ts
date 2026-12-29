@@ -234,9 +234,10 @@ const candidatasCte = (filtroUsuario = ''): string => `
 const CANDIDATAS_CTE = candidatasCte();
 
 /**
- * Reporte anual: TODAS las transacciones no anuladas del anio (pagadas o no), mas los
- * ciclos ya pagados que estan en historial_transacciones. "Gastado" suma todas las
- * cuotas y "Capital pagado" solo lo efectivamente pagado. `clave` une cada cuota con
+ * Reporte anual: las cuotas del anio (pagadas o no) de transacciones no anuladas, mas
+ * los ciclos ya pagados que estan en historial_transacciones. El anio de una cuota es el
+ * de su fecha de pago o, si no se ha pagado, el de su fecha programada (ver
+ * ORIGEN_REPORTE): las cuotas de otros anios no entran. "Gastado" suma esas cuotas y "Capital pagado" solo lo efectivamente pagado. `clave` une cada cuota con
  * su transaccion o con su ciclo del historial. Las cuotas visibles para el usuario se
  * filtran con CUOTA_VISIBLE_USUARIO. Parametros: $1 = anio, $2 = id_usuario (NULL = todos).
  */
@@ -247,9 +248,7 @@ const REPORTE_USUARIO_CTE = `
       t.id_transaccion, t.id_usuario, t.fecha, t.descripcion, t.comentario,
       t.id_categoria, t.id_tipo_transaccion
     FROM transacciones t
-    WHERE t.fecha >= make_date($1::int, 1, 1)
-      AND t.fecha <  make_date($1::int + 1, 1, 1)
-      AND t.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
+    WHERE t.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
       AND COALESCE(t.id_estado_registro, 0) <> ${ESTADO_REGISTRO_ANULADO_ID}
     UNION ALL
     SELECT DISTINCT
@@ -257,22 +256,22 @@ const REPORTE_USUARIO_CTE = `
       h.id_transaccion, h.id_usuario, h.fecha, h.descripcion, h.comentario,
       h.id_categoria, h.id_tipo_transaccion
     FROM historial_transacciones h
-    WHERE h.fecha >= make_date($1::int, 1, 1)
-      AND h.fecha <  make_date($1::int + 1, 1, 1)
   ),
   detalle_reporte AS (
     SELECT
       'T' || d.id_transaccion AS clave,
       d.id, d.id_participante, d.id_usuario_relacionado, d.id_tipo_transaccion,
       d.id_metodo_pago, d.id_estado, d.numero_cuota, d.total_cuotas, d.fecha_pago,
-      d.monto, d.monto_pagado, d.interes_acumulado, d.interes_pagado
+      d.monto, d.monto_pagado, d.interes_acumulado, d.interes_pagado,
+      COALESCE(d.fecha_pago, d.fecha_programada) AS fecha_cuota
     FROM detalle_transacciones d
     UNION ALL
     SELECT
       'H' || h.id_transaccion || '-' || h.ciclo,
       -h.id_historial, h.id_participante, h.id_usuario_relacionado, h.id_tipo_detalle,
       h.id_metodo_pago, h.id_estado, h.numero_cuota, h.total_cuotas, h.fecha_pago,
-      h.monto, h.monto_pagado, h.interes_acumulado, h.interes_pagado
+      h.monto, h.monto_pagado, h.interes_acumulado, h.interes_pagado,
+      COALESCE(h.fecha_pago, h.fecha_programada)
     FROM historial_transacciones h
   )
 `;
@@ -286,6 +285,8 @@ const origenCierre = (fuente: string): string => `
 const ORIGEN_REPORTE = `
   transacciones_reporte t
   JOIN detalle_reporte d        ON d.clave = t.clave
+    AND COALESCE(d.fecha_cuota, t.fecha) >= make_date($1::int, 1, 1)
+    AND COALESCE(d.fecha_cuota, t.fecha) <  make_date($1::int + 1, 1, 1)
 `;
 
 /**
@@ -604,7 +605,7 @@ export class CierreAnualService implements OnModuleInit {
 
   /**
    * Reporte anual del usuario de la sesion (cualquier rol): todas sus
-   * transacciones del anio (pagadas o pendientes), agrupadas igual que el cierre, mas lo que ya
+   * cuotas del anio (pagadas o pendientes), agrupadas igual que el cierre, mas lo que ya
    * tenga consolidado. Solo permite el anio actual y el anterior. No modifica datos.
    * El administrador ve a todos los usuarios o al que elija en idUsuarioFiltro.
    */
@@ -805,7 +806,7 @@ export class CierreAnualService implements OnModuleInit {
 
   /**
    * Cuotas de una fila. Sin `reporte` (cierre anual) usa las candidatas
-   * totalmente pagadas; con el (reporte anual) usa todas las transacciones del
+   * totalmente pagadas; con el (reporte anual) usa las cuotas del
    * anio y solo las cuotas visibles para ese usuario (null = todos).
    */
   private async findDetalleRows(

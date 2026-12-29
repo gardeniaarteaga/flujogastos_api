@@ -229,49 +229,58 @@ export function buildReporteCierreAnual(input: ReporteCierreAnualInput): {
     'puede recuperar. Sus montos quedaron guardados en la tabla consolidado_anual_participantes.',
   );
 
-  // 1) Consolidado guardado, seccionado y totalizado por tipo y forma de pago.
-  lineas.push(...titulo('1. CONSOLIDADO GUARDADO POR TIPO Y FORMA DE PAGO'));
+  // 1) Consolidado guardado por forma de pago: cada una sale una sola vez, con un
+  // subtotal por tipo (Debito y Credito no se suman entre si).
+  lineas.push(...titulo('1. CONSOLIDADO GUARDADO POR FORMA DE PAGO'));
 
-  for (const grupo of grupos) {
-    const porMetodo = new Map<string, ConsolidadoAnualItem[]>();
+  const metodos = [...new Set(input.resumen.map((item) => item.nombre_metodo_pago ?? ''))].sort(
+    (a, b) => a.localeCompare(b),
+  );
 
-    for (const item of grupo.items) {
-      const clave = item.nombre_metodo_pago ?? '';
-      porMetodo.set(clave, [...(porMetodo.get(clave) ?? []), item]);
+  for (const clave of metodos) {
+    const metodo = clave || 'Sin forma de pago';
+    const gruposMetodo = grupos
+      .map((grupo) => ({
+        ...grupo,
+        items: grupo.items.filter((item) => (item.nombre_metodo_pago ?? '') === clave),
+      }))
+      .filter((grupo) => grupo.items.length > 0);
+
+    lineas.push(...subtitulo(`Forma de pago: ${metodo}`));
+    lineas.push(...encabezado(COLUMNAS_CONSOLIDADO));
+
+    for (const item of gruposMetodo.flatMap((grupo) => grupo.items)) {
+      lineas.push(
+        fila(COLUMNAS_CONSOLIDADO, [
+          item.nombre_usuario ?? `Usuario ${item.id_usuario}`,
+          item.nombre_participante ?? `Participante ${item.id_participante}`,
+          item.es_titular ? 'Si' : 'No',
+          item.nombre_tipo_transaccion ?? '-',
+          String(item.cantidad_transacciones),
+          String(item.cantidad_cuotas),
+          money(item.monto_gastado),
+          money(item.monto_pagado),
+          money(item.intereses_pagados),
+          money(item.total_pagado),
+        ]),
+      );
     }
 
-    for (const [clave, items] of [...porMetodo.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-      const metodo = clave || 'Sin forma de pago';
-      lineas.push(...subtitulo(`${grupo.etiqueta} - Forma de pago: ${metodo}`));
-      lineas.push(...encabezado(COLUMNAS_CONSOLIDADO));
-
-      for (const item of items) {
-        lineas.push(
-          fila(COLUMNAS_CONSOLIDADO, [
-            item.nombre_usuario ?? `Usuario ${item.id_usuario}`,
-            item.nombre_participante ?? `Participante ${item.id_participante}`,
-            item.es_titular ? 'Si' : 'No',
-            item.nombre_tipo_transaccion ?? '-',
-            String(item.cantidad_transacciones),
-            String(item.cantidad_cuotas),
-            money(item.monto_gastado),
-            money(item.monto_pagado),
-            money(item.intereses_pagados),
-            money(item.total_pagado),
-          ]),
-        );
-      }
-
+    for (const grupo of gruposMetodo) {
       lineas.push(
         filaTotales(
-          `Subtotal ${metodo}`,
-          sumar(items),
+          `Subtotal ${grupo.etiqueta} ${metodo}`,
+          sumar(grupo.items),
           transaccionesPorClave.get(claveMetodo(grupo.tipo, clave))?.size ?? 0,
         ),
       );
     }
+  }
 
-    lineas.push('', filaTotales(`TOTAL ${grupo.etiqueta}`, grupo.totales, grupo.transacciones));
+  lineas.push('');
+
+  for (const grupo of grupos) {
+    lineas.push(filaTotales(`TOTAL ${grupo.etiqueta}`, grupo.totales, grupo.transacciones));
   }
 
   // 2) Detalle de cada transaccion y cuota eliminada.
