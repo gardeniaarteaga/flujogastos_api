@@ -158,9 +158,9 @@ type Executor = Pick<DataSource | EntityManager, 'query'>;
  * Parametros: $1 = anio, $2 = id_estado PAGADO.
  *
  * - Fecha dentro del anio.
- * - Transaccion no anulada (ni por estado ni por estado de registro).
- * - Al menos una cuota activa y ninguna cuota activa con algo pendiente
- *   (estado distinto de PAGADO, capital sin cubrir o intereses pendientes).
+ * - Transaccion en estado PAGADO y con el registro no anulado.
+ * - Al menos una cuota activa y todas las cuotas activas en estado PAGADO. Solo se
+ *   mira el estado: no se valida que los montos pagados o los intereses cuadren.
  * - Pagos variables que aun tengan cuotas programadas a futuro quedan fuera.
  */
 const candidatasCte = (filtroUsuario = ''): string => `
@@ -169,7 +169,7 @@ const candidatasCte = (filtroUsuario = ''): string => `
     FROM transacciones t
     WHERE t.fecha >= make_date($1::int, 1, 1)${filtroUsuario}
       AND t.fecha <  make_date($1::int + 1, 1, 1)
-      AND t.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
+      AND t.id_estado = $2
       AND COALESCE(t.id_estado_registro, 0) <> ${ESTADO_REGISTRO_ANULADO_ID}
       AND EXISTS (
         SELECT 1
@@ -182,11 +182,7 @@ const candidatasCte = (filtroUsuario = ''): string => `
         FROM detalle_transacciones d
         WHERE d.id_transaccion = t.id_transaccion
           AND d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
-          AND (
-                d.id_estado <> $2
-             OR COALESCE(d.monto_pagado, 0) < COALESCE(d.monto, 0)
-             OR COALESCE(d.interes_pendiente, 0) > 0
-          )
+          AND d.id_estado <> $2
       )
       AND NOT (
         t.id_tipo_cuota = ${TIPO_CUOTA_VARIABLE_ID}

@@ -674,6 +674,11 @@ export class TransaccionesService {
         ? await this.findEstadoByIdAndFlag(ESTADO_REGISTRO_ANULADO_ID, "R")
         : null;
     let detallesGuardados: DetalleTransaccion[] = [];
+    // Se compara antes de sobrescribir la transaccion con los datos enviados.
+    const cambiaInicioInteres =
+      visibleTransaccion.transaccion.fecha !== resolvedInput.fecha ||
+      (visibleTransaccion.transaccion.cuotas_sin_intereses === true) !==
+        resolvedInput.cuotas_sin_intereses;
 
     await this.dataSource.transaction(async (manager) => {
       visibleTransaccion.transaccion.fecha = resolvedInput.fecha;
@@ -718,6 +723,7 @@ export class TransaccionesService {
           estadoPendiente.id_estado,
           estadoPagado.id_estado,
           updateTransaccionDto.aplicar_metodo_pago_a_pagadas === true,
+          cambiaInicioInteres,
         );
       } else {
         await manager.delete(DetalleTransaccion, {
@@ -1661,6 +1667,10 @@ export class TransaccionesService {
     detalle.interes_pagado = this.toNumericString(
       this.centsToAmount(interesPagadoActualizadoCentavos),
     );
+    // El saldo pasa a otra cuota: esta queda solo con lo pagado para que la suma
+    // de las cuotas siga siendo el monto de la transaccion.
+    detalle.monto = detalle.monto_pagado;
+    detalle.interes_acumulado = detalle.interes_pagado;
     detalle.interes_pendiente = this.toNumericString(0);
     detalle.fecha_pago = fechaPagoActual;
     detalle.id_estado = estadoPagadoId;
@@ -1672,12 +1682,7 @@ export class TransaccionesService {
       id_transaccion: detalle.id_transaccion,
       fecha_pago: null,
       fecha_programada: detalle.fecha_programada,
-      fecha_inicio_interes: this.resolveFechaInicioInteresRestante(
-        detalle.fecha_ultimo_calculo,
-        detalle.fecha_inicio_interes,
-        detalle.fecha_programada,
-        this.usaFechaProgramadaComoInicioInteres(detalle),
-      ),
+      fecha_inicio_interes: this.resolveFechaInicioInteresSaldo(detalle),
       interes_acumulado: this.toNumericString(0),
       interes_pagado: this.toNumericString(0),
       interes_pendiente: this.toNumericString(0),
@@ -4485,6 +4490,7 @@ export class TransaccionesService {
     estadoPendienteId: number,
     estadoPagadoId: number,
     aplicarMetodoPagoAPagadas = false,
+    cambiaInicioInteres = false,
   ): Promise<DetalleTransaccion[]> {
     const existingByParticipante =
       this.buildDetalleMapByParticipante(existingDetalles);
@@ -4597,17 +4603,18 @@ export class TransaccionesService {
           continue;
         }
 
+        detalle.fecha_inicio_interes = this.resolveFechaInicioInteresAlEditar(
+          detalle,
+          detallesAplicados,
+          cuotaEnviada.fecha_programada,
+          resolvedInput,
+          cambiaInicioInteres ||
+            detalle.id_metodo_pago !== metodoPagoParticipante,
+        );
         detalle.monto = this.toNumericString(cuotaEnviada.monto);
         detalle.fecha_programada = cuotaEnviada.fecha_programada;
         detalle.id_metodo_pago = metodoPagoParticipante;
         detalle.nota = notaParticipante;
-
-        detalle.fecha_inicio_interes = this.resolveFechaInicioInteresRestante(
-          detalle.fecha_ultimo_calculo,
-          resolvedInput.fecha_inicio_interes,
-          cuotaEnviada.fecha_programada,
-          resolvedInput.cuotas_sin_intereses,
-        );
         detalle.numero_cuota = index + 1;
         detalle.total_cuotas = totalCuotasActivas;
         if (!this.isDetalleAnulado(detalle)) {
@@ -4800,20 +4807,100 @@ export class TransaccionesService {
     return Math.max(0, this.toCents(Number(detalle.interes_pendiente ?? 0)));
   }
 
-  private usaFechaProgramadaComoInicioInteres(
+  /**
+   * Inicio de intereses del saldo que deja un pago parcial. El interes ya calculado
+   * quedo pagado, asi que el saldo sigue desde el dia siguiente y no lo cobra otra vez.
+   */
+  private resolveFechaInicioInteresSaldo(
     detalle: Pick<
       DetalleTransaccion,
-      "fecha_inicio_interes" | "fecha_programada"
+      "fecha_inicio_interes" | "fecha_programada" | "fecha_ultimo_calculo"
     >,
-  ): boolean {
-    const fechaInicioInteres = this.normalizeOptionalIsoDate(
-      detalle.fecha_inicio_interes,
-    );
-    const fechaProgramada = this.normalizeOptionalIsoDate(
-      detalle.fecha_programada,
+  ): string | null {
+    const inicio =
+      this.normalizeOptionalIsoDate(detalle.fecha_inicio_interes) ??
+      this.normalizeOptionalIsoDate(detalle.fecha_programada);
+    const ultimoCalculo = this.normalizeOptionalIsoDate(
+      detalle.fecha_ultimo_calculo,
     );
 
-    return fechaProgramada !== null && fechaInicioInteres === fechaProgramada;
+    return ultimoCalculo && (!inicio || ultimoCalculo >= inicio)
+      ? this.addDaysToIsoDate(ultimoCalculo, 1)
+      : inicio;
+  }
+
+  /**
+   * Inicio de intereses de una cuota sin pagos al editar la transaccion. El calculo
+   * diario recalcula todo el interes desde esta fecha: adelantarla borraria lo ya
+   * acumulado, asi que solo cambia si cambian las condiciones que la definen.
+   */
+  private resolveFechaInicioInteresAlEditar(
+    detalle: DetalleTransaccion,
+    detallesAplicados: DetalleTransaccion[],
+    fechaProgramadaNueva: string | null,
+    resolvedInput: ResolvedTransaccionInput,
+    cambianCondiciones: boolean,
+  ): string | null {
+    const programadaNueva = this.normalizeOptionalIsoDate(fechaProgramadaNueva);
+    const inicioSaldo = this.getInicioInteresSaldoParcial(
+      detalle,
+      detallesAplicados,
+    );
+
+    if (inicioSaldo) {
+      return resolvedInput.cuotas_sin_intereses &&
+        programadaNueva &&
+        programadaNueva > inicioSaldo
+        ? programadaNueva
+        : inicioSaldo;
+    }
+
+    const inicioActual = this.normalizeOptionalIsoDate(
+      detalle.fecha_inicio_interes,
+    );
+
+    if (
+      !resolvedInput.cuotas_sin_intereses &&
+      !cambianCondiciones &&
+      inicioActual
+    ) {
+      // Las cuotas agregadas despues generan interes desde su propia fecha programada.
+      return inicioActual ===
+        this.normalizeOptionalIsoDate(detalle.fecha_programada)
+        ? (programadaNueva ?? inicioActual)
+        : inicioActual;
+    }
+
+    // Mismo inicio que tendria la cuota al crearse con las condiciones nuevas.
+    return this.resolveFechaInicioInteresRestante(
+      null,
+      resolvedInput.fecha_inicio_interes,
+      fechaProgramadaNueva,
+      resolvedInput.cuotas_sin_intereses,
+    );
+  }
+
+  /**
+   * Inicio de intereses de una cuota que es el saldo de un pago parcial (comparte
+   * fecha programada con una cuota pagada). Al editar se conserva: antes de esa fecha
+   * el interes ya se pago. Null si no es un saldo.
+   */
+  private getInicioInteresSaldoParcial(
+    detalle: DetalleTransaccion,
+    detallesAplicados: DetalleTransaccion[],
+  ): string | null {
+    const programada = this.normalizeOptionalIsoDate(detalle.fecha_programada);
+    const esSaldo =
+      programada !== null &&
+      detallesAplicados.some(
+        (aplicado) =>
+          this.normalizeOptionalIsoDate(aplicado.fecha_programada) ===
+          programada,
+      );
+
+    return esSaldo
+      ? this.normalizeOptionalIsoDate(detalle.fecha_inicio_interes)
+      : null;
   }
 
   private shouldApplyPendingInteres(idEstado: number | null): boolean {

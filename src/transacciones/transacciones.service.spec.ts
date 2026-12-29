@@ -1916,6 +1916,216 @@ describe("TransaccionesService", () => {
     });
   });
 
+  it.each([
+    ["con intereses ya calculados", "2026-06-25", "2026-06-26"],
+    ["sin intereses calculados", null, "2026-03-31"],
+  ])("un pago parcial deja la cuota con lo pagado y pasa el saldo a otra cuota (%s)", async (_caso, ultimoCalculo, inicioSaldo) => {
+    const manager = {
+      create: jest.fn((_entity: unknown, value: object) => ({ ...value })),
+      save: jest.fn(async (_entity: unknown, value: any) => {
+        value.id ??= 2;
+        return value;
+      }),
+    };
+    const service = new TransaccionesService(
+      {
+        transaction: (callback: (value: typeof manager) => unknown) =>
+          callback(manager),
+      } as never,
+      ...(Array.from({ length: 9 }, () => createRepositoryMock()) as [
+        never, never, never, never, never, never, never, never, never,
+      ]),
+      { createCobroIngresadoNotificationsSafely: jest.fn() } as never,
+    );
+    const cuota = {
+      id: 1,
+      id_transaccion: 77,
+      id_participante: 20,
+      monto: "93.18",
+      monto_pagado: "0.00",
+      interes_acumulado: "5.60",
+      interes_pagado: "0.00",
+      interes_pendiente: "5.60",
+      fecha_programada: "2026-03-31",
+      fecha_inicio_interes: "2026-03-31",
+      fecha_ultimo_calculo: ultimoCalculo,
+      numero_cuota: 1,
+      total_cuotas: 1,
+      id_tipo_transaccion: 1,
+      id_estado: 4,
+    };
+    const transaccion = {
+      id_transaccion: 77,
+      id_usuario: 1,
+      monto: "93.18",
+      id_tipo_transaccion: 1,
+      id_tipo_cuota: 1,
+      saldo_pendiente: "93.18",
+    };
+    const internals = service as any;
+    const estados: Record<string, number> = {
+      PAGADO: 1,
+      "PAGO PARCIAL": 3,
+      PENDIENTE: 4,
+    };
+    jest.spyOn(internals, "ensureNotAdmin").mockResolvedValue(undefined);
+    jest.spyOn(internals, "findOneDetailed").mockResolvedValue({});
+    jest
+      .spyOn(internals, "findEstadoByFlagAndName")
+      .mockImplementation(async (...args: unknown[]) => ({
+        id_estado: estados[args[1] as string],
+      }));
+    jest.spyOn(internals, "findAccessibleTransaccion").mockResolvedValue({
+      transaccion,
+      detalles: [cuota],
+      detallesCompletos: [cuota],
+      isOwner: true,
+    });
+
+    await service.applyPagos(
+      77,
+      { pagos: [{ id_detalle: 1, monto: 8 }] } as never,
+      1,
+    );
+
+    expect(cuota).toMatchObject({
+      monto: "2.40",
+      monto_pagado: "2.40",
+      interes_acumulado: "5.60",
+      interes_pagado: "5.60",
+      interes_pendiente: "0.00",
+      id_estado: 1,
+      numero_cuota: 1,
+      total_cuotas: 2,
+    });
+    expect(manager.create.mock.calls[0][1]).toMatchObject({
+      monto: "90.78",
+      monto_pagado: "0.00",
+      fecha_inicio_interes: inicioSaldo,
+      id_estado: 4,
+      numero_cuota: 2,
+      total_cuotas: 2,
+    });
+    expect(transaccion).toMatchObject({
+      monto: "93.18",
+      saldo_pendiente: "90.78",
+      id_estado: 3,
+    });
+  });
+
+  it.each([
+    ["sin intereses, misma fecha", true, "2026-03-31", "2026-06-26"],
+    ["sin intereses, fecha posterior", true, "2026-08-31", "2026-08-31"],
+    ["con intereses", false, "2026-03-31", "2026-06-26"],
+  ])("al editar no vuelve a cobrar intereses al saldo de un pago parcial (%s)", async (_caso, sinIntereses, programada, inicioSaldo) => {
+    const service = new TransaccionesService(
+      {} as never,
+      ...(Array.from({ length: 9 }, () => createRepositoryMock()) as [
+        never, never, never, never, never, never, never, never, never,
+      ]),
+      {} as never,
+    );
+    const cuota = (extra: object) => ({
+      id_participante: 20,
+      interes_pagado: "0.00",
+      id_metodo_pago: 6,
+      fecha_pago: null,
+      fecha_ultimo_calculo: null,
+      total_cuotas: 3,
+      id_estado: 4,
+      monto_pagado: "0.00",
+      ...extra,
+    });
+    const detalles = [
+      cuota({ id: 1, numero_cuota: 1, monto: "2.40", monto_pagado: "2.40", interes_pagado: "5.60", fecha_programada: "2026-03-31", fecha_inicio_interes: "2026-03-31", id_estado: 1 }),
+      cuota({ id: 2, numero_cuota: 2, monto: "90.78", fecha_programada: "2026-03-31", fecha_inicio_interes: "2026-06-26" }),
+      cuota({ id: 3, numero_cuota: 3, monto: "93.18", fecha_programada: "2026-04-30", fecha_inicio_interes: "2026-04-30" }),
+    ];
+    const manager = {
+      save: jest.fn(async (_entity: unknown, value: unknown) => value),
+    };
+
+    await (service as any).updateDetallesPreservingAppliedPayments(
+      manager,
+      detalles,
+      20,
+      {
+        id_tipo_transaccion: 1,
+        id_metodo_pago: 6,
+        id_estado: 3,
+        fecha_inicio_interes: "2026-03-25",
+        cuotas_sin_intereses: sinIntereses,
+        cuotas_titular: [
+          { monto: 2.4, fecha_programada: "2026-03-31" },
+          { monto: 90.78, fecha_programada: programada },
+          { monto: 93.18, fecha_programada: "2026-04-30" },
+        ],
+        participantes_detalle: [],
+      },
+      4,
+      1,
+    );
+
+    expect((detalles[1] as any).fecha_inicio_interes).toBe(inicioSaldo);
+    expect((detalles[2] as any).fecha_inicio_interes).toBe("2026-04-30");
+  });
+
+  it.each([
+    ["conserva el inicio si no cambia nada", {}, false, 6, "2026-04-30", "2026-03-25"],
+    ["una cuota agregada sigue su fecha programada", { fecha_inicio_interes: "2026-04-30" }, false, 6, "2026-05-15", "2026-05-15"],
+    ["usa el inicio nuevo si cambia la fecha de la transaccion", {}, true, 6, "2026-04-30", "2026-04-01"],
+    ["usa el inicio nuevo si cambia la forma de pago", {}, false, 7, "2026-04-30", "2026-04-01"],
+  ])("al editar no pierde el interes acumulado de las cuotas pendientes: %s", async (_caso, extra, cambia, metodo, programada, esperado) => {
+    const service = new TransaccionesService(
+      {} as never,
+      ...(Array.from({ length: 9 }, () => createRepositoryMock()) as [
+        never, never, never, never, never, never, never, never, never,
+      ]),
+      {} as never,
+    );
+    const pagada = {
+      id: 1, id_participante: 20, numero_cuota: 1, monto: "10.00", monto_pagado: "10.00",
+      interes_pagado: "0.00", fecha_pago: "2026-03-31", fecha_programada: "2026-03-31",
+      fecha_inicio_interes: "2026-03-25", id_metodo_pago: 6, id_estado: 1,
+    };
+    const pendiente = {
+      id: 2, id_participante: 20, numero_cuota: 2, monto: "10.00", monto_pagado: "0.00",
+      interes_pagado: "0.00", interes_pendiente: "1.50", fecha_pago: null,
+      fecha_programada: "2026-04-30", fecha_inicio_interes: "2026-03-25",
+      fecha_ultimo_calculo: "2026-06-25", id_metodo_pago: 6, id_estado: 4,
+      ...extra,
+    };
+
+    await (service as any).updateDetallesPreservingAppliedPayments(
+      { save: jest.fn(async (_entity: unknown, value: unknown) => value) },
+      [pagada, pendiente],
+      20,
+      {
+        id_tipo_transaccion: 1,
+        id_metodo_pago: metodo,
+        id_estado: 3,
+        fecha_inicio_interes: "2026-04-01",
+        cuotas_sin_intereses: false,
+        cuotas_titular: [
+          { monto: 10, fecha_programada: "2026-03-31" },
+          { monto: 10, fecha_programada: programada },
+        ],
+        participantes_detalle: [],
+      },
+      4,
+      1,
+      false,
+      cambia,
+    );
+
+    expect(pendiente).toMatchObject({
+      fecha_inicio_interes: esperado,
+      interes_pendiente: "1.50",
+      id_metodo_pago: metodo,
+    });
+    expect(pagada.fecha_inicio_interes).toBe("2026-03-25");
+  });
+
   describe("ampliarCuotas", () => {
     const detalle = (extra: Partial<DetalleTransaccion>) =>
       ({
