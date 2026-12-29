@@ -58,6 +58,16 @@ export interface ConsolidadoAnualItem {
   total_pagado: number;
 }
 
+/** Conteo de transacciones distintas de un tipo (Debito o Credito). */
+export interface TransaccionesPorTipo {
+  id_tipo_transaccion: number;
+  transacciones: number;
+}
+
+export interface TransaccionesPorFormaPago extends TransaccionesPorTipo {
+  id_metodo_pago: number;
+}
+
 /** Como quedaria cada fila de la tabla consolidada despues del cierre. */
 export type EstadoFilaProyeccion = 'nueva' | 'acumulada' | 'sin_cambios';
 
@@ -75,10 +85,12 @@ export interface CierreAnualPreview {
   /** Lo que aportaria este cierre (solo transacciones candidatas). */
   resumen: ConsolidadoAnualItem[];
   /**
-   * Transacciones distintas por forma de pago (para subtotales): una transaccion
+   * Transacciones distintas por forma de pago y tipo (para subtotales): una transaccion
    * repartida entre varios participantes aparece en varias filas del resumen.
    */
-  transacciones_por_forma_pago: { id_metodo_pago: number; transacciones: number }[];
+  transacciones_por_forma_pago: TransaccionesPorFormaPago[];
+  /** Transacciones distintas por tipo: Debito y Credito nunca se suman entre si. */
+  transacciones_por_tipo: TransaccionesPorTipo[];
   /** Como quedaria la tabla consolidado_anual_participantes para el anio. */
   proyeccion: ConsolidadoProyeccionItem[];
 }
@@ -110,14 +122,16 @@ export interface ReporteAnual {
   transacciones: number;
   cuotas: number;
   resumen: ConsolidadoAnualItem[];
-  transacciones_por_forma_pago: { id_metodo_pago: number; transacciones: number }[];
+  transacciones_por_forma_pago: TransaccionesPorFormaPago[];
+  transacciones_por_tipo: TransaccionesPorTipo[];
   /**
-   * Transacciones distintas por participante: una transaccion con cuotas en varias
+   * Transacciones distintas por participante y tipo: una transaccion con cuotas en varias
    * formas de pago aparece en varias filas del resumen.
    */
   transacciones_por_participante: {
     id_usuario: number;
     id_participante: number;
+    id_tipo_transaccion: number;
     transacciones: number;
   }[];
   /** Lo ya consolidado de este usuario en cierres anteriores del anio. */
@@ -326,7 +340,7 @@ export class CierreAnualService implements OnModuleInit {
     const idEstadoPagado = await this.findEstadoPagadoId();
     const params = [anio, idEstadoPagado];
 
-    const [conteoRows, resumenRows, porMetodoRows, existentes] = await Promise.all([
+    const [conteoRows, resumenRows, porMetodoRows, porTipoRows, existentes] = await Promise.all([
       this.dataSource.query(
         `WITH ${CANDIDATAS_CTE} ${this.conteoSql('candidatas')}`,
         params,
@@ -338,11 +352,21 @@ export class CierreAnualService implements OnModuleInit {
       this.dataSource.query(
         `
         WITH ${CANDIDATAS_CTE}
-        SELECT d.id_metodo_pago, COUNT(DISTINCT d.id_transaccion)::int AS transacciones
-        FROM candidatas c
-        JOIN detalle_transacciones d ON d.id_transaccion = c.id_transaccion
+        SELECT d.id_metodo_pago, t.id_tipo_transaccion,
+               COUNT(DISTINCT t.id_transaccion)::int AS transacciones
+        FROM ${origenCierre('candidatas')}
         WHERE d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
-        GROUP BY d.id_metodo_pago
+        GROUP BY d.id_metodo_pago, t.id_tipo_transaccion
+        `,
+        params,
+      ) as Promise<RawRow[]>,
+      this.dataSource.query(
+        `
+        WITH ${CANDIDATAS_CTE}
+        SELECT t.id_tipo_transaccion, COUNT(DISTINCT t.id_transaccion)::int AS transacciones
+        FROM ${origenCierre('candidatas')}
+        WHERE d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
+        GROUP BY t.id_tipo_transaccion
         `,
         params,
       ) as Promise<RawRow[]>,
@@ -361,6 +385,11 @@ export class CierreAnualService implements OnModuleInit {
       resumen,
       transacciones_por_forma_pago: porMetodoRows.map((row) => ({
         id_metodo_pago: this.toInt(row.id_metodo_pago),
+        id_tipo_transaccion: this.toInt(row.id_tipo_transaccion),
+        transacciones: this.toInt(row.transacciones),
+      })),
+      transacciones_por_tipo: porTipoRows.map((row) => ({
+        id_tipo_transaccion: this.toInt(row.id_tipo_transaccion),
         transacciones: this.toInt(row.transacciones),
       })),
       proyeccion: this.buildProyeccion(existentes, resumen),
@@ -568,7 +597,14 @@ export class CierreAnualService implements OnModuleInit {
 
     const params = [anio, idUsuarioSesion];
 
-    const [conteoRows, resumenRows, porMetodoRows, porParticipanteRows, consolidadoRows] = await Promise.all([
+    const [
+      conteoRows,
+      resumenRows,
+      porMetodoRows,
+      porTipoRows,
+      porParticipanteRows,
+      consolidadoRows,
+    ] = await Promise.all([
       this.dataSource.query(
         `
         WITH ${REPORTE_USUARIO_CTE}
@@ -588,23 +624,35 @@ export class CierreAnualService implements OnModuleInit {
       this.dataSource.query(
         `
         WITH ${REPORTE_USUARIO_CTE}
-        SELECT d.id_metodo_pago, COUNT(DISTINCT t.id_transaccion)::int AS transacciones
+        SELECT d.id_metodo_pago, t.id_tipo_transaccion,
+               COUNT(DISTINCT t.id_transaccion)::int AS transacciones
         FROM ${ORIGEN_REPORTE}
         WHERE d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
           AND ${CUOTA_VISIBLE_USUARIO}
-        GROUP BY d.id_metodo_pago
+        GROUP BY d.id_metodo_pago, t.id_tipo_transaccion
         `,
         params,
       ) as Promise<RawRow[]>,
       this.dataSource.query(
         `
         WITH ${REPORTE_USUARIO_CTE}
-        SELECT t.id_usuario, d.id_participante,
+        SELECT t.id_tipo_transaccion, COUNT(DISTINCT t.id_transaccion)::int AS transacciones
+        FROM ${ORIGEN_REPORTE}
+        WHERE d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
+          AND ${CUOTA_VISIBLE_USUARIO}
+        GROUP BY t.id_tipo_transaccion
+        `,
+        params,
+      ) as Promise<RawRow[]>,
+      this.dataSource.query(
+        `
+        WITH ${REPORTE_USUARIO_CTE}
+        SELECT t.id_usuario, d.id_participante, t.id_tipo_transaccion,
                COUNT(DISTINCT t.id_transaccion)::int AS transacciones
         FROM ${ORIGEN_REPORTE}
         WHERE d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
           AND ${CUOTA_VISIBLE_USUARIO}
-        GROUP BY t.id_usuario, d.id_participante
+        GROUP BY t.id_usuario, d.id_participante, t.id_tipo_transaccion
         `,
         params,
       ) as Promise<RawRow[]>,
@@ -620,11 +668,17 @@ export class CierreAnualService implements OnModuleInit {
       resumen: this.sortItems(resumenRows.map((row) => this.mapItem(row))),
       transacciones_por_forma_pago: porMetodoRows.map((row) => ({
         id_metodo_pago: this.toInt(row.id_metodo_pago),
+        id_tipo_transaccion: this.toInt(row.id_tipo_transaccion),
+        transacciones: this.toInt(row.transacciones),
+      })),
+      transacciones_por_tipo: porTipoRows.map((row) => ({
+        id_tipo_transaccion: this.toInt(row.id_tipo_transaccion),
         transacciones: this.toInt(row.transacciones),
       })),
       transacciones_por_participante: porParticipanteRows.map((row) => ({
         id_usuario: this.toInt(row.id_usuario),
         id_participante: this.toInt(row.id_participante),
+        id_tipo_transaccion: this.toInt(row.id_tipo_transaccion),
         transacciones: this.toInt(row.transacciones),
       })),
       consolidado: consolidadoRows,
@@ -776,6 +830,7 @@ export class CierreAnualService implements OnModuleInit {
         t.descripcion,
         t.comentario,
         t.monto                                AS monto_transaccion,
+        t.id_tipo_transaccion,
         tt.nombre                              AS nombre_tipo_transaccion,
         cat.nombre_categoria,
         d.id                                   AS id_detalle,
@@ -1008,6 +1063,7 @@ export class CierreAnualService implements OnModuleInit {
       descripcion: this.toNullableString(row.descripcion),
       comentario: this.toNullableString(row.comentario),
       monto_transaccion: this.toAmount(row.monto_transaccion),
+      id_tipo_transaccion: this.toInt(row.id_tipo_transaccion),
       nombre_tipo_transaccion: this.toNullableString(row.nombre_tipo_transaccion),
       nombre_categoria: this.toNullableString(row.nombre_categoria),
       id_detalle: this.toInt(row.id_detalle),

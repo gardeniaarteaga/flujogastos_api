@@ -9,6 +9,7 @@ export interface ReporteCuotaEliminada {
   descripcion: string | null;
   comentario: string | null;
   monto_transaccion: number;
+  id_tipo_transaccion: number;
   nombre_tipo_transaccion: string | null;
   nombre_categoria: string | null;
   id_detalle: number;
@@ -38,6 +39,20 @@ export interface ReporteCierreAnualInput {
   resumen: ConsolidadoAnualItem[];
   cuotasEliminadas: ReporteCuotaEliminada[];
 }
+
+/** tipo_transaccion: 1 = Debito (gasto), 2 = Credito (ingreso). */
+const TIPO_TRANSACCION_CREDITO_ID = 2;
+
+type TipoMovimiento = 'debito' | 'credito';
+
+/** Orden en que se listan los tipos. Nunca se suman entre si. */
+const TIPOS_MOVIMIENTO: { tipo: TipoMovimiento; etiqueta: string }[] = [
+  { tipo: 'debito', etiqueta: 'DEBITO' },
+  { tipo: 'credito', etiqueta: 'CREDITO' },
+];
+
+const tipoMovimiento = (item: { id_tipo_transaccion: number }): TipoMovimiento =>
+  item.id_tipo_transaccion === TIPO_TRANSACCION_CREDITO_ID ? 'credito' : 'debito';
 
 const ANCHO = 132;
 const EOL = '\r\n';
@@ -154,22 +169,37 @@ export function buildReporteCierreAnual(input: ReporteCierreAnualInput): {
   contenido: string;
 } {
   const lineas: string[] = [];
-  const totalesGenerales = sumar(input.resumen);
   const cuotasAnuladas = input.cuotasEliminadas.filter((cuota) => cuota.anulada).length;
 
-  // Transacciones distintas por forma de pago (solo cuotas activas, igual que el consolidado).
-  const transaccionesPorMetodo = new Map<string, Set<number>>();
+  // Transacciones distintas por tipo y por tipo + forma de pago (solo cuotas activas,
+  // igual que el consolidado).
+  const transaccionesPorClave = new Map<string, Set<number>>();
+  const claveMetodo = (tipo: TipoMovimiento, metodo: string | null) => `${tipo}|${metodo ?? ''}`;
 
   for (const cuota of input.cuotasEliminadas) {
     if (cuota.anulada) {
       continue;
     }
 
-    const clave = cuota.nombre_metodo_pago ?? '';
-    const ids = transaccionesPorMetodo.get(clave) ?? new Set<number>();
-    ids.add(cuota.id_transaccion);
-    transaccionesPorMetodo.set(clave, ids);
+    const tipo = tipoMovimiento(cuota);
+
+    for (const clave of [tipo, claveMetodo(tipo, cuota.nombre_metodo_pago)]) {
+      const ids = transaccionesPorClave.get(clave) ?? new Set<number>();
+      ids.add(cuota.id_transaccion);
+      transaccionesPorClave.set(clave, ids);
+    }
   }
+
+  const grupos = TIPOS_MOVIMIENTO.map(({ tipo, etiqueta }) => {
+    const items = input.resumen.filter((item) => tipoMovimiento(item) === tipo);
+    return {
+      tipo,
+      etiqueta,
+      items,
+      totales: sumar(items),
+      transacciones: transaccionesPorClave.get(tipo)?.size ?? 0,
+    };
+  }).filter((grupo) => grupo.items.length > 0);
 
   lineas.push(...titulo(`REPORTE DE CIERRE ANUAL ${input.anio}`));
   lineas.push(
@@ -180,53 +210,69 @@ export function buildReporteCierreAnual(input: ReporteCierreAnualInput): {
     `Cuotas eliminadas         : ${input.cuotas}` +
       (cuotasAnuladas > 0 ? ` (incluye ${cuotasAnuladas} anuladas, no suman al consolidado)` : ''),
     `Notificaciones eliminadas : ${input.notificaciones}`,
-    `Monto gastado             : ${money(totalesGenerales.gastado)}`,
-    `Capital pagado            : ${money(totalesGenerales.pagado)}`,
-    `Intereses pagados         : ${money(totalesGenerales.intereses)}`,
-    `Total pagado              : ${money(totalesGenerales.total)}`,
+  );
+
+  for (const { tipo, etiqueta, totales, transacciones } of grupos) {
+    lineas.push(
+      ...subtitulo(`${etiqueta} (${tipo === 'credito' ? 'ingresos' : 'gastos'})`),
+      `Transacciones             : ${transacciones}`,
+      `${tipo === 'credito' ? 'Monto ingresado' : 'Monto gastado  '}           : ${money(totales.gastado)}`,
+      `Capital pagado            : ${money(totales.pagado)}`,
+      `Intereses pagados         : ${money(totales.intereses)}`,
+      `Total pagado              : ${money(totales.total)}`,
+    );
+  }
+
+  lineas.push(
     '',
     'La informacion detallada de estas transacciones se elimino de la base de datos y no se',
     'puede recuperar. Sus montos quedaron guardados en la tabla consolidado_anual_participantes.',
   );
 
-  // 1) Consolidado guardado, seccionado y totalizado por forma de pago.
-  lineas.push(...titulo('1. CONSOLIDADO GUARDADO POR FORMA DE PAGO'));
+  // 1) Consolidado guardado, seccionado y totalizado por tipo y forma de pago.
+  lineas.push(...titulo('1. CONSOLIDADO GUARDADO POR TIPO Y FORMA DE PAGO'));
 
-  const porMetodo = new Map<string, ConsolidadoAnualItem[]>();
+  for (const grupo of grupos) {
+    const porMetodo = new Map<string, ConsolidadoAnualItem[]>();
 
-  for (const item of input.resumen) {
-    const clave = item.nombre_metodo_pago ?? '';
-    porMetodo.set(clave, [...(porMetodo.get(clave) ?? []), item]);
-  }
+    for (const item of grupo.items) {
+      const clave = item.nombre_metodo_pago ?? '';
+      porMetodo.set(clave, [...(porMetodo.get(clave) ?? []), item]);
+    }
 
-  for (const [clave, items] of [...porMetodo.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const metodo = clave || 'Sin forma de pago';
-    lineas.push(...subtitulo(`Forma de pago: ${metodo}`));
-    lineas.push(...encabezado(COLUMNAS_CONSOLIDADO));
+    for (const [clave, items] of [...porMetodo.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      const metodo = clave || 'Sin forma de pago';
+      lineas.push(...subtitulo(`${grupo.etiqueta} - Forma de pago: ${metodo}`));
+      lineas.push(...encabezado(COLUMNAS_CONSOLIDADO));
 
-    for (const item of items) {
+      for (const item of items) {
+        lineas.push(
+          fila(COLUMNAS_CONSOLIDADO, [
+            item.nombre_usuario ?? `Usuario ${item.id_usuario}`,
+            item.nombre_participante ?? `Participante ${item.id_participante}`,
+            item.es_titular ? 'Si' : 'No',
+            item.nombre_tipo_transaccion ?? '-',
+            String(item.cantidad_transacciones),
+            String(item.cantidad_cuotas),
+            money(item.monto_gastado),
+            money(item.monto_pagado),
+            money(item.intereses_pagados),
+            money(item.total_pagado),
+          ]),
+        );
+      }
+
       lineas.push(
-        fila(COLUMNAS_CONSOLIDADO, [
-          item.nombre_usuario ?? `Usuario ${item.id_usuario}`,
-          item.nombre_participante ?? `Participante ${item.id_participante}`,
-          item.es_titular ? 'Si' : 'No',
-          item.nombre_tipo_transaccion ?? '-',
-          String(item.cantidad_transacciones),
-          String(item.cantidad_cuotas),
-          money(item.monto_gastado),
-          money(item.monto_pagado),
-          money(item.intereses_pagados),
-          money(item.total_pagado),
-        ]),
+        filaTotales(
+          `Subtotal ${metodo}`,
+          sumar(items),
+          transaccionesPorClave.get(claveMetodo(grupo.tipo, clave))?.size ?? 0,
+        ),
       );
     }
 
-    lineas.push(
-      filaTotales(`Subtotal ${metodo}`, sumar(items), transaccionesPorMetodo.get(clave)?.size ?? 0),
-    );
+    lineas.push('', filaTotales(`TOTAL ${grupo.etiqueta}`, grupo.totales, grupo.transacciones));
   }
-
-  lineas.push('', filaTotales('TOTAL GENERAL', totalesGenerales, input.transacciones));
 
   // 2) Detalle de cada transaccion y cuota eliminada.
   lineas.push(...titulo('2. DETALLE DE TRANSACCIONES ELIMINADAS'));
