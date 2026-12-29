@@ -171,6 +171,7 @@ export interface CierreAnualDetalleItem {
   numero_cuota: number;
   total_cuotas: number;
   fecha_pago: string | null;
+  nombre_estado: string | null;
   monto: number;
   monto_pagado: number;
   intereses_generados: number;
@@ -827,6 +828,7 @@ export class CierreAnualService implements OnModuleInit {
         d.numero_cuota,
         d.total_cuotas,
         TO_CHAR(d.fecha_pago, 'YYYY-MM-DD')    AS fecha_pago,
+        et.nombre_estado,
         COALESCE(d.monto, 0)                   AS monto,
         COALESCE(d.monto_pagado, 0)            AS monto_pagado,
         COALESCE(d.interes_acumulado, 0)       AS intereses_generados,
@@ -834,6 +836,7 @@ export class CierreAnualService implements OnModuleInit {
         COALESCE(d.monto_pagado, 0) + COALESCE(d.interes_pagado, 0) AS total_pagado
       FROM ${esReporte ? ORIGEN_REPORTE : origenCierre('candidatas')}
       LEFT JOIN categorias cat      ON cat.id_categoria = t.id_categoria
+      LEFT JOIN estados_transaccion et ON et.id_estado = d.id_estado
       WHERE d.id_estado <> ${ESTADO_TRANSACCION_ANULADA_ID}
         AND t.id_usuario = $3
         AND d.id_participante = $4
@@ -862,6 +865,7 @@ export class CierreAnualService implements OnModuleInit {
       numero_cuota: this.toInt(row.numero_cuota),
       total_cuotas: this.toInt(row.total_cuotas),
       fecha_pago: this.toNullableString(row.fecha_pago),
+      nombre_estado: this.toNullableString(row.nombre_estado),
       monto: this.toAmount(row.monto),
       monto_pagado: this.toAmount(row.monto_pagado),
       intereses_generados: this.toAmount(row.intereses_generados),
