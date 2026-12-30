@@ -750,6 +750,9 @@ export class TransaccionesService {
           estadoPendiente.id_estado,
           estadoPagado.id_estado,
         );
+        visibleTransaccion.transaccion.intereses = this.toNumericString(
+          this.calculateTransaccionInteresPendiente(detallesGuardados),
+        );
       }
 
       visibleTransaccion.transaccion.id_estado = resolvedInput.id_estado;
@@ -974,6 +977,9 @@ export class TransaccionesService {
         );
       visibleTransaccion.transaccion.saldo_pendiente = this.toNumericString(
         this.calculateTransaccionSaldoPendiente(detallesActualizados),
+      );
+      visibleTransaccion.transaccion.intereses = this.toNumericString(
+        this.calculateTransaccionInteresPendiente(detallesActualizados),
       );
       visibleTransaccion.transaccion.fecha_ultimo_pago = fechaUltimoPagoActual;
 
@@ -2509,7 +2515,7 @@ export class TransaccionesService {
           ? Number(detalle.interes_pagado ?? 0)
           : 0;
         const interesPendienteDetalle = aplicaInteresDetalle
-          ? Number(detalle.interes_pendiente ?? 0)
+          ? this.centsToAmount(this.getInteresPendienteCentavos(detalle))
           : 0;
         const saldoPendiente = this.centsToAmount(
           this.getSaldoPendienteCentavos(detalle),
@@ -4953,6 +4959,18 @@ export class TransaccionesService {
 
     return (
       principalPendienteCentavos + this.getInteresPendienteCentavos(detalle)
+    );
+  }
+
+  /** Interes que aun se debe: las cuotas pagadas o anuladas no suman. */
+  private calculateTransaccionInteresPendiente(
+    detalles: Pick<DetalleTransaccion, "id_estado" | "interes_pendiente">[],
+  ): number {
+    return this.centsToAmount(
+      detalles.reduce(
+        (sum, detalle) => sum + this.getInteresPendienteCentavos(detalle),
+        0,
+      ),
     );
   }
 

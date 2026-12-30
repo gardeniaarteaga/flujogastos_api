@@ -14,8 +14,7 @@ describe('InteresesService', () => {
             total_intereses_generados: '0.00',
           },
         ])
-        .mockResolvedValueOnce(undefined)
-        .mockResolvedValueOnce(undefined),
+        .mockResolvedValue(undefined),
     } as unknown as EntityManager;
 
     const dataSource = {
@@ -29,7 +28,7 @@ describe('InteresesService', () => {
     await service.calculateDailyIntereses('manual');
 
     expect(dataSource.transaction).toHaveBeenCalledTimes(1);
-    expect(manager.query).toHaveBeenCalledTimes(3);
+    expect(manager.query).toHaveBeenCalledTimes(4);
 
     const [sql, params] = (manager.query as jest.Mock).mock.calls[0];
 
@@ -50,5 +49,15 @@ describe('InteresesService', () => {
     );
     expect(sql).toContain("UPPER(COALESCE(er.nombre_estado, '')) <> 'ANULADO'");
     expect(params).toEqual(['America/El_Salvador']);
+
+    // Las cuotas pagadas pierden el interes pendiente antes de totalizar.
+    const limpiezaSql = (manager.query as jest.Mock).mock.calls[1][0];
+    expect(limpiezaSql).toContain("= 'PAGADO'");
+    expect(limpiezaSql).toContain('interes_pendiente = 0');
+    expect(limpiezaSql).toContain('interes_acumulado = COALESCE(dt.interes_pagado, 0)');
+
+    const totalSql = (manager.query as jest.Mock).mock.calls[2][0];
+    expect(totalSql).toContain("IN ('PENDIENTE', 'PAGO PARCIAL')");
+    expect(totalSql).toContain('FILTER (WHERE ec.id_estado IS NOT NULL)');
   });
 });

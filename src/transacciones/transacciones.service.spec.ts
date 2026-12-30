@@ -1210,6 +1210,86 @@ describe("TransaccionesService", () => {
     });
   });
 
+  it("al pagar una cuota deja de sumar su interes y el de las ya pagadas", async () => {
+    const save = jest.fn(async (_entity: unknown, value: unknown) => value);
+    const repo = () => createRepositoryMock() as never;
+    const service = new TransaccionesService(
+      {
+        transaction: (callback: (value: unknown) => unknown) =>
+          callback({ save }),
+      } as never,
+      repo(),
+      repo(),
+      repo(),
+      repo(),
+      repo(),
+      repo(),
+      repo(),
+      repo(),
+      repo(),
+      {
+        createCobroIngresadoNotificationsSafely: jest.fn(),
+        createPagoRecibidoNotificationsSafely: jest.fn(),
+      } as never,
+    );
+    const internals = service as any;
+    const estados: Record<string, number> = {
+      PAGADO: 1,
+      "PAGO PARCIAL": 3,
+      PENDIENTE: 4,
+    };
+    const cuota = (id: number, idEstado: number, interes: string) => ({
+      id,
+      id_participante: 30,
+      fecha_programada: `2026-0${id}-10`,
+      numero_cuota: id,
+      monto: "25.00",
+      monto_pagado: idEstado === 1 ? "25.00" : "0.00",
+      interes_pagado: "0.00",
+      interes_pendiente: interes,
+      id_estado: idEstado,
+      id_tipo_transaccion: 1,
+    });
+    const detalles = [cuota(1, 1, "9.00"), cuota(2, 4, "2.00"), cuota(3, 4, "1.50")];
+    const transaccion = {
+      id_transaccion: 77,
+      id_usuario: 9,
+      id_tipo_transaccion: 1,
+      intereses: "12.50",
+      saldo_pendiente: "53.50",
+    };
+
+    internals.formasPagoRepository.findOne.mockResolvedValue({
+      nombre_metodo: "Tarjeta",
+    });
+    jest
+      .spyOn(internals, "findEstadoByFlagAndName")
+      .mockImplementation(async (...args: unknown[]) => ({
+        id_estado: estados[args[1] as string],
+      }));
+    jest.spyOn(internals, "findOneDetailed").mockResolvedValue({});
+    jest.spyOn(internals, "findAccessibleTransaccion").mockResolvedValue({
+      transaccion,
+      detalles,
+      detallesCompletos: detalles,
+      isOwner: true,
+    });
+
+    await service.applyPagos(
+      77,
+      { pagos: [{ id_detalle: 2, monto: 27 }] } as never,
+      9,
+    );
+
+    expect(detalles[1]).toMatchObject({
+      id_estado: 1,
+      interes_pagado: "2.00",
+      interes_pendiente: "0.00",
+    });
+    expect(transaccion.intereses).toBe("1.50");
+    expect(transaccion.saldo_pendiente).toBe("26.50");
+  });
+
   describe("deudaCancelada al aplicar pagos de un participante", () => {
     const cuota = (
       id: number,

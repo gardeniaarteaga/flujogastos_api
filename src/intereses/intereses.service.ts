@@ -51,6 +51,7 @@ export class InteresesService {
     return this.dataSource.transaction(async (manager) => {
       const calculationSummary = await this.calculateDetalleIntereses(manager);
 
+      await this.clearInteresesCuotasPagadas(manager);
       await this.syncTransaccionesIntereses(manager);
 
       const detalleConSaldos = await this.enrichDetalleConSaldos(
@@ -435,6 +436,24 @@ export class InteresesService {
     };
   }
 
+  /**
+   * Una cuota pagada no debe interes: descarta el pendiente que le haya quedado de
+   * calculos anteriores y conserva solo el interes que realmente se pago.
+   */
+  private async clearInteresesCuotasPagadas(manager: EntityManager): Promise<void> {
+    await manager.query(`
+      UPDATE detalle_transacciones dt
+      SET
+        interes_acumulado = COALESCE(dt.interes_pagado, 0),
+        interes_pendiente = 0
+      FROM estados_transaccion ec
+      WHERE ec.id_estado = dt.id_estado
+        AND ec.flag = 'T'
+        AND UPPER(COALESCE(ec.nombre_estado, '')) = 'PAGADO'
+        AND COALESCE(dt.interes_pendiente, 0) <> 0
+    `);
+  }
+
   private async syncTransaccionesIntereses(manager: EntityManager): Promise<void> {
     await manager.query(`
       UPDATE transacciones t
@@ -442,8 +461,11 @@ export class InteresesService {
       FROM (
         SELECT
           dt.id_transaccion,
-          COALESCE(SUM(COALESCE(dt.interes_pendiente, 0)::numeric), 0)::numeric(12, 2) AS total_interes_pendiente
+          COALESCE(SUM(COALESCE(dt.interes_pendiente, 0)::numeric) FILTER (WHERE ec.id_estado IS NOT NULL), 0)::numeric(12, 2) AS total_interes_pendiente
         FROM detalle_transacciones dt
+        LEFT JOIN estados_transaccion ec
+          ON ec.id_estado = dt.id_estado
+          AND UPPER(COALESCE(ec.nombre_estado, '')) IN ('PENDIENTE', 'PAGO PARCIAL')
         GROUP BY dt.id_transaccion
       ) resumen
       WHERE t.id_transaccion = resumen.id_transaccion
