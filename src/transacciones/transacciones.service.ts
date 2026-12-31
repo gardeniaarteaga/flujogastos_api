@@ -38,7 +38,7 @@ import {
 
 const DETALLE_TIPO_TRANSACCION_TITULAR_ID = 1;
 const DETALLE_TIPO_TRANSACCION_PARTICIPANTE_ID = 2;
-const TIPO_CUOTA_FIJA_ID = 1;
+const TIPO_CUOTA_DEFINIDA_ID = 1;
 const TIPO_CUOTA_VARIABLE_ID = 2;
 const ESTADO_TRANSACCION_ANULADA_ID = 2;
 const ESTADO_TRANSACCION_PENDIENTE_ID = 3;
@@ -1894,7 +1894,7 @@ export class TransaccionesService {
       id_tipo_cuota:
         dto.id_tipo_cuota ??
         existingTransaccion?.id_tipo_cuota ??
-        TIPO_CUOTA_FIJA_ID,
+        TIPO_CUOTA_DEFINIDA_ID,
       id_metodo_pago:
         dto.id_metodo_pago ?? existingTransaccion?.id_metodo_pago ?? 0,
       id_categoria: dto.id_categoria ?? existingTransaccion?.id_categoria ?? 0,

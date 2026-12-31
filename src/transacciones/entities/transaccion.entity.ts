@@ -17,6 +17,7 @@ export class Transaccion {
   @Column({ name: 'id_tipo_transaccion', type: 'int' })
   id_tipo_transaccion!: number;
 
+  /** Catalogo tipo_cuotas: 1 = definidas, 2 = abiertas (pago variable), 3 = fijas. */
   @Column({ name: 'id_tipo_cuota', type: 'int', default: 1 })
   id_tipo_cuota!: number;
 
