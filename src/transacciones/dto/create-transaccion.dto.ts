@@ -4,12 +4,15 @@ import {
   IsArray,
   IsBoolean,
   IsDateString,
+  IsIn,
   IsInt,
   IsNumber,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 
@@ -100,6 +103,18 @@ export class CreateTransaccionDto {
   @ValidateNested({ each: true })
   @Type(() => CuotaProgramadaDto)
   cuotas_titular?: CuotaProgramadaDto[];
+
+  /** Catalogo tipo_periodicidad: 1 = dia fijo del mes, 2 = quincenal, 3 = fin de mes, 4 = pago unico. */
+  @IsOptional()
+  @IsIn([1, 2, 3, 4])
+  id_tipo_periodicidad_titular?: number | null;
+
+  /** Obligatorio con dia fijo; en los demas tipos se ignora. */
+  @ValidateIf((dto) => dto.id_tipo_periodicidad_titular === 1)
+  @IsInt()
+  @Min(1)
+  @Max(31)
+  dia_programado_titular?: number | null;
 
   @IsOptional()
   @IsArray()

@@ -2206,6 +2206,77 @@ describe("TransaccionesService", () => {
     expect(pagada.fecha_inicio_interes).toBe("2026-03-25");
   });
 
+  describe("guardarPeriodicidad", () => {
+    const guardar = async (dto: object, detalles: object[], anteriores?: Map<number, object>) => {
+      const manager = { save: jest.fn() };
+      await (Object.create(TransaccionesService.prototype) as any).guardarPeriodicidad(manager, detalles, dto, 1, anteriores);
+      return manager;
+    };
+
+    it("guarda la de cada persona en todas sus cuotas", async () => {
+      const detalles = [1, 1, 2, 2, 3].map((id_participante, index) => ({
+        id_participante,
+        fecha_programada: `2027-0${index + 1}-28`,
+      }));
+      const manager = await guardar(
+        {
+          id_tipo_periodicidad_titular: 1,
+          dia_programado_titular: 18,
+          // El dia solo aplica a dia fijo.
+          participantes_detalle: [
+            { id_participante: 2, id_tipo_periodicidad: 3, dia_programado: 9 },
+          ],
+        },
+        detalles,
+      );
+
+      expect(
+        detalles.map((d: any) => [d.id_participante, d.id_tipo_periodicidad, d.dia_programado]),
+      ).toEqual([
+        [1, 1, 18],
+        [1, 1, 18],
+        [2, 3, null],
+        [2, 3, null],
+        // Una sola cuota: pago unico.
+        [3, 4, null],
+      ]);
+      expect(manager.save).toHaveBeenCalledTimes(1);
+    });
+
+    it("conserva la anterior si no se envia y la limpia con null", async () => {
+      const anteriores = new Map([
+        [1, { id_tipo_periodicidad: 2, dia_programado: null }],
+        [2, { id_tipo_periodicidad: 1, dia_programado: 5 }],
+      ]);
+      const detalles = [1, 1, 2, 2].map((id_participante, index) => ({
+        id_participante,
+        fecha_programada: `2027-0${index + 1}-28`,
+      }));
+      await guardar({ id_tipo_periodicidad_titular: null }, detalles, anteriores);
+
+      expect(
+        detalles.map((d: any) => [d.id_tipo_periodicidad ?? null, d.dia_programado ?? null]),
+      ).toEqual([[null, null], [null, null], [1, 5], [1, 5]]);
+    });
+
+    it("sigue siendo pago unico si un pago parcial partio la cuota y deja de serlo con mas fechas", async () => {
+      const partida = [1, 1].map((id_participante) => ({
+        id_participante,
+        fecha_programada: "2027-01-31",
+      }));
+      await guardar({ id_tipo_periodicidad_titular: 1, dia_programado_titular: 30 }, partida);
+      expect(partida.map((d: any) => d.id_tipo_periodicidad)).toEqual([4, 4]);
+
+      const varias = ["2027-01-31", "2027-02-28"].map((fecha_programada) => ({
+        id_participante: 1,
+        id_tipo_periodicidad: 4,
+        fecha_programada,
+      }));
+      await guardar({ id_tipo_periodicidad_titular: 4 }, varias);
+      expect(varias.map((d) => d.id_tipo_periodicidad)).toEqual([null, null]);
+    });
+  });
+
   describe("ampliarCuotas", () => {
     const detalle = (extra: Partial<DetalleTransaccion>) =>
       ({
@@ -2645,5 +2716,69 @@ describe("TransaccionesService", () => {
       ).rejects.toThrow("efectivo");
       expect(manager.save).not.toHaveBeenCalled();
     });
+  });
+
+  it("los recordatorios incluyen cuotas lejanas y la proxima cuota de las que tienen vencidas", async () => {
+    const transacciones = createRepositoryMock<any>();
+    const detalles = createRepositoryMock<any>();
+    transacciones.find.mockResolvedValue([
+      { id_transaccion: 1, id_usuario: 1, descripcion: "Mixta" },
+      { id_transaccion: 2, id_usuario: 1, descripcion: "Lejana" },
+      { id_transaccion: 3, id_usuario: 1, descripcion: "Vencida" },
+    ]);
+    const cuota = (id_transaccion: number, fecha_programada: string) => ({
+      id_transaccion,
+      fecha_programada,
+      id_usuario_relacionado: 1,
+      id_estado: 4,
+    });
+    detalles.find.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      cuota(1, "2027-02-25"),
+      cuota(1, "2026-11-25"),
+      cuota(1, "2027-01-25"),
+      cuota(1, "2026-12-25"),
+      cuota(2, "2027-02-20"),
+      cuota(3, "2026-10-25"),
+    ]);
+    const service = new TransaccionesService(
+      {} as never,
+      transacciones as never,
+      detalles as never,
+      createRepositoryMock() as never,
+      createRepositoryMock() as never,
+      createRepositoryMock() as never,
+      createRepositoryMock() as never,
+      createRepositoryMock() as never,
+      createRepositoryMock() as never,
+      createRepositoryMock() as never,
+      {} as never,
+    );
+    jest
+      .spyOn(service as any, "todayAsLocalIsoDate")
+      .mockReturnValue("2026-12-30");
+
+    expect(await service.findRecordatoriosPendientes(1)).toEqual([
+      {
+        id_transaccion: 3,
+        descripcion: "Vencida",
+        fecha_programada: "2026-10-25",
+        proxima_fecha_programada: null,
+        cuotas_vencidas: 1,
+      },
+      {
+        id_transaccion: 1,
+        descripcion: "Mixta",
+        fecha_programada: "2026-11-25",
+        proxima_fecha_programada: "2027-01-25",
+        cuotas_vencidas: 2,
+      },
+      {
+        id_transaccion: 2,
+        descripcion: "Lejana",
+        fecha_programada: "2027-02-20",
+        proxima_fecha_programada: "2027-02-20",
+        cuotas_vencidas: 0,
+      },
+    ]);
   });
 });

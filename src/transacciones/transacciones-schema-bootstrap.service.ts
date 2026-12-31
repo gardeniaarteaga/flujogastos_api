@@ -4,6 +4,7 @@ import { DataSource } from 'typeorm';
 
 import { ensureParticipantesCuentaSchema } from '../participantes/participante-cuenta.util';
 import { HISTORIAL_TRANSACCIONES_DDL } from './historial-transacciones.sql';
+import { PERIODICIDAD_DDL } from './periodicidad.sql';
 
 @Injectable()
 export class TransaccionesSchemaBootstrapService implements OnModuleInit {
@@ -366,6 +367,8 @@ export class TransaccionesSchemaBootstrapService implements OnModuleInit {
       ALTER TABLE detalle_transacciones
       ADD COLUMN IF NOT EXISTS nota VARCHAR(75) NULL
     `);
+
+    await this.dataSource.query(PERIODICIDAD_DDL);
 
     await ensureParticipantesCuentaSchema(this.dataSource);
 

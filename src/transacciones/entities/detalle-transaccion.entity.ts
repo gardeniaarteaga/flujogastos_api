@@ -96,6 +96,18 @@ export class DetalleTransaccion {
   @Column({ name: 'nota', type: 'varchar', length: 75, nullable: true })
   nota!: string | null;
 
+  /**
+   * Catalogo tipo_periodicidad: 1 = dia fijo del mes, 2 = quincenal, 3 = fin de mes,
+   * 4 = pago unico.
+   * Se repite en todas las cuotas de la persona; null si no se conoce.
+   */
+  @Column({ name: 'id_tipo_periodicidad', type: 'int', nullable: true })
+  id_tipo_periodicidad!: number | null;
+
+  /** Dia del mes en que se paga; solo con periodicidad de dia fijo. */
+  @Column({ name: 'dia_programado', type: 'int', nullable: true })
+  dia_programado!: number | null;
+
   @CreateDateColumn({ name: 'fecha_creacion', type: 'timestamp' })
   fecha_creacion!: Date;
 }

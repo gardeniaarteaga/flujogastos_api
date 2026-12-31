@@ -40,6 +40,8 @@ const DETALLE_TIPO_TRANSACCION_TITULAR_ID = 1;
 const DETALLE_TIPO_TRANSACCION_PARTICIPANTE_ID = 2;
 const TIPO_CUOTA_DEFINIDA_ID = 1;
 const TIPO_CUOTA_VARIABLE_ID = 2;
+const PERIODICIDAD_DIA_FIJO_ID = 1;
+const PERIODICIDAD_PAGO_UNICO_ID = 4;
 const ESTADO_TRANSACCION_ANULADA_ID = 2;
 const ESTADO_TRANSACCION_PENDIENTE_ID = 3;
 const ESTADO_TRANSACCION_PAGO_PARCIAL_ID = 4;
@@ -67,6 +69,8 @@ type TransaccionDetalleResponse = {
   nombre_estado: string | null;
   id_referencia_banco: string | null;
   nota: string | null;
+  id_tipo_periodicidad: number | null;
+  dia_programado: number | null;
   fecha_creacion: Date;
   es_titular: boolean;
 };
@@ -75,7 +79,14 @@ type RecordatorioPendienteResponse = {
   id_transaccion: number;
   descripcion: string | null;
   fecha_programada: string | null;
+  /** Primera cuota pendiente que aun no vence. */
+  proxima_fecha_programada: string | null;
   cuotas_vencidas: number;
+};
+
+type PeriodicidadInput = {
+  id_tipo_periodicidad?: number | null;
+  dia_programado?: number | null;
 };
 
 type ResolvedCuotaInput = {
@@ -266,6 +277,12 @@ export class TransaccionesService {
         estadoPendiente.id_estado,
         estadoPagado.id_estado,
       );
+      await this.guardarPeriodicidad(
+        manager,
+        detallesGuardados,
+        createTransaccionDto,
+        titularParticipante.id_participante,
+      );
       savedTransaccion.id_estado = this.resolveEstadoTransaccionDesdeDetalles(
         resolvedInput.id_tipo_transaccion,
         detallesGuardados,
@@ -441,6 +458,8 @@ export class TransaccionesService {
             id_estado: fila.id_estado,
             id_referencia_banco: fila.id_referencia_banco,
             nota: fila.nota,
+            id_tipo_periodicidad: null,
+            dia_programado: null,
             fecha_creacion: fila.fecha_archivado,
           }),
         );
@@ -498,18 +517,7 @@ export class TransaccionesService {
         transaccion,
       ]),
     );
-    const hoy = new Date();
-    const DIAS_ANTICIPACION_RECORDATORIO = 12;
     const hoyISO = this.todayAsLocalIsoDate();
-    const limiteRecordatorio = new Date(
-      Date.UTC(
-        hoy.getUTCFullYear(),
-        hoy.getUTCMonth(),
-        hoy.getUTCDate() + DIAS_ANTICIPACION_RECORDATORIO,
-      ),
-    )
-      .toISOString()
-      .slice(0, 10);
 
     const detalles = await this.detalleTransaccionesRepository.find({
       where: { id_transaccion: In([...transaccionesMap.keys()]) },
@@ -528,10 +536,8 @@ export class TransaccionesService {
       const estaPendiente =
         detalle.id_estado === ESTADO_TRANSACCION_PENDIENTE_ID ||
         detalle.id_estado === ESTADO_TRANSACCION_PAGO_PARCIAL_ID;
-      const enPeriodo =
-        !detalle.fecha_programada ||
-        detalle.fecha_programada <= limiteRecordatorio;
-      return perteneceAlUsuario && estaPendiente && enPeriodo;
+      // Sin tope de fecha: el panel filtra segun "Dias a mostrar".
+      return perteneceAlUsuario && estaPendiente;
     });
 
     const transaccionesCalificadas = new Map<
@@ -539,6 +545,7 @@ export class TransaccionesService {
       {
         descripcion: string | null;
         primeraFechaProgramada: string | null;
+        proximaFechaProgramada: string | null;
         cuotasVencidas: number;
       }
     >();
@@ -546,11 +553,13 @@ export class TransaccionesService {
       const transaccion = transaccionesMap.get(detalle.id_transaccion)!;
       const esVencida =
         !!detalle.fecha_programada && detalle.fecha_programada < hoyISO;
+      const fechaProxima = esVencida ? null : detalle.fecha_programada;
       const existente = transaccionesCalificadas.get(detalle.id_transaccion);
       if (!existente) {
         transaccionesCalificadas.set(detalle.id_transaccion, {
           descripcion: transaccion.descripcion,
           primeraFechaProgramada: detalle.fecha_programada,
+          proximaFechaProgramada: fechaProxima,
           cuotasVencidas: esVencida ? 1 : 0,
         });
         continue;
@@ -562,6 +571,13 @@ export class TransaccionesService {
       ) {
         existente.primeraFechaProgramada = detalle.fecha_programada;
       }
+      if (
+        fechaProxima &&
+        (!existente.proximaFechaProgramada ||
+          fechaProxima < existente.proximaFechaProgramada)
+      ) {
+        existente.proximaFechaProgramada = fechaProxima;
+      }
       if (esVencida) {
         existente.cuotasVencidas += 1;
       }
@@ -572,6 +588,7 @@ export class TransaccionesService {
         id_transaccion: idTransaccion,
         descripcion: datos.descripcion,
         primeraFechaProgramada: datos.primeraFechaProgramada,
+        proximaFechaProgramada: datos.proximaFechaProgramada,
         cuotasVencidas: datos.cuotasVencidas,
       }))
       .sort((left, right) => {
@@ -583,11 +600,12 @@ export class TransaccionesService {
           : 0;
         return leftDate - rightDate;
       })
-      .map(({ id_transaccion, descripcion, primeraFechaProgramada, cuotasVencidas }) => ({
-        id_transaccion,
-        descripcion,
-        fecha_programada: primeraFechaProgramada,
-        cuotas_vencidas: cuotasVencidas,
+      .map((item) => ({
+        id_transaccion: item.id_transaccion,
+        descripcion: item.descripcion,
+        fecha_programada: item.primeraFechaProgramada,
+        proxima_fecha_programada: item.proximaFechaProgramada,
+        cuotas_vencidas: item.cuotasVencidas,
       }));
   }
 
@@ -680,6 +698,10 @@ export class TransaccionesService {
       (visibleTransaccion.transaccion.cuotas_sin_intereses === true) !==
         resolvedInput.cuotas_sin_intereses;
 
+    const periodicidadAnterior = this.getPeriodicidadPorParticipante(
+      visibleTransaccion.detalles,
+    );
+
     await this.dataSource.transaction(async (manager) => {
       visibleTransaccion.transaccion.fecha = resolvedInput.fecha;
       visibleTransaccion.transaccion.monto = this.toNumericString(
@@ -741,6 +763,14 @@ export class TransaccionesService {
           estadoPagado.id_estado,
         );
       }
+
+      await this.guardarPeriodicidad(
+        manager,
+        detallesGuardados,
+        updateTransaccionDto,
+        visibleTransaccion.titularParticipante.id_participante,
+        periodicidadAnterior,
+      );
 
       if (shouldApplyManagedEstadoChange) {
         detallesGuardados = await this.applyManagedEstadoChangeToDetalles(
@@ -1206,8 +1236,15 @@ export class TransaccionesService {
     const totalCuotas = ultima.numero_cuota + cuotas.length;
 
     await this.dataSource.transaction(async (manager) => {
+      const { tipo, dia } = this.resolvePeriodicidad(
+        [...existentes, ...cuotas],
+        ampliarCuotasDto.id_tipo_periodicidad ? ampliarCuotasDto : ultima,
+      );
+
       for (const detalle of existentes) {
         detalle.total_cuotas = totalCuotas;
+        detalle.id_tipo_periodicidad = tipo;
+        detalle.dia_programado = dia;
         await manager.save(DetalleTransaccion, detalle);
       }
 
@@ -1234,6 +1271,8 @@ export class TransaccionesService {
           id_metodo_pago: ultima.id_metodo_pago,
           id_estado: estadoPendiente.id_estado,
           nota: ultima.nota ?? null,
+          id_tipo_periodicidad: tipo,
+          dia_programado: dia,
         });
         detallesActualizados.push(
           await manager.save(DetalleTransaccion, nuevoDetalle),
@@ -1388,6 +1427,10 @@ export class TransaccionesService {
           await manager.save(DetalleTransaccion, detalle);
         }
 
+        const periodicidad = this.resolvePeriodicidad(
+          fechas.map((fecha) => ({ fecha_programada: fecha })),
+          renovarCuotasDto,
+        );
         const nuevas = Array.from(ultimaPorPersona.values()).flatMap((ultima) =>
           fechas.map((fecha, index) =>
             manager.create(DetalleTransaccion, {
@@ -1414,6 +1457,9 @@ export class TransaccionesService {
               id_metodo_pago: ultima.id_metodo_pago,
               id_estado: estadoPendiente.id_estado,
               nota: ultima.nota ?? null,
+              // Las fechas son nuevas e iguales para todos: la periodicidad es la de ellas.
+              id_tipo_periodicidad: periodicidad.tipo,
+              dia_programado: periodicidad.dia,
             }),
           ),
         );
@@ -1509,6 +1555,14 @@ export class TransaccionesService {
           ...seleccionadas.map((detalle) => detalle.id_participante),
         ]);
 
+        // Si el titular ya paga cuotas, las que recibe toman su periodicidad.
+        const cuotaTitular = existentes.find(
+          (detalle) =>
+            detalle.id_participante === idTitular &&
+            !this.isDetalleAnulado(detalle) &&
+            this.tienePeriodicidadRepetida(detalle),
+        );
+
         for (const detalle of seleccionadas) {
           detalle.id_participante = idTitular;
           detalle.id_usuario_relacionado = null;
@@ -1552,9 +1606,17 @@ export class TransaccionesService {
                 left.id - right.id,
             );
 
+          const { tipo, dia } = this.resolvePeriodicidad(
+            cuotas,
+            (idParticipante === idTitular ? cuotaTitular : undefined) ??
+              cuotas.find((detalle) => this.tienePeriodicidadRepetida(detalle)),
+          );
+
           for (const [index, detalle] of cuotas.entries()) {
             detalle.numero_cuota = index + 1;
             detalle.total_cuotas = cuotas.length;
+            detalle.id_tipo_periodicidad = tipo;
+            detalle.dia_programado = dia;
             await manager.save(DetalleTransaccion, detalle);
           }
         }
@@ -1703,6 +1765,8 @@ export class TransaccionesService {
       id_tipo_transaccion: detalle.id_tipo_transaccion,
       id_metodo_pago: detalle.id_metodo_pago,
       id_estado: estadoPendienteId,
+      id_tipo_periodicidad: detalle.id_tipo_periodicidad ?? null,
+      dia_programado: detalle.dia_programado ?? null,
     });
 
     await manager.save(DetalleTransaccion, detalle);
@@ -2556,6 +2620,8 @@ export class TransaccionesService {
             detalle.id_participante === titularParticipanteId
               ? null
               : (detalle.nota ?? null),
+          id_tipo_periodicidad: detalle.id_tipo_periodicidad ?? null,
+          dia_programado: detalle.dia_programado ?? null,
           fecha_creacion: detalle.fecha_creacion,
           es_titular:
             titularParticipanteId !== null &&
@@ -4003,6 +4069,129 @@ export class TransaccionesService {
         this.centsToAmount(montoActualCentavos + interesesDetalleCentavos),
       );
     });
+  }
+
+  private tienePeriodicidadRepetida(detalle: DetalleTransaccion): boolean {
+    return (
+      Boolean(detalle.id_tipo_periodicidad) &&
+      detalle.id_tipo_periodicidad !== PERIODICIDAD_PAGO_UNICO_ID
+    );
+  }
+
+  /**
+   * Con una sola fecha es pago unico, aunque un pago parcial la haya partido en dos
+   * cuotas. Con varias se usa la indicada; pago unico ya no aplica.
+   */
+  private resolvePeriodicidad(
+    cuotas: Array<{ fecha_programada?: string | null }>,
+    indicada: PeriodicidadInput | null | undefined,
+  ): { tipo: number | null; dia: number | null } {
+    const primeraFecha = this.normalizeOptionalIsoDate(
+      cuotas[0]?.fecha_programada ?? null,
+    );
+    const esPagoUnico =
+      cuotas.length === 1 ||
+      (primeraFecha !== null &&
+        cuotas.every(
+          (cuota) =>
+            this.normalizeOptionalIsoDate(cuota.fecha_programada ?? null) ===
+            primeraFecha,
+        ));
+
+    if (esPagoUnico) {
+      return { tipo: PERIODICIDAD_PAGO_UNICO_ID, dia: null };
+    }
+
+    const tipo = indicada?.id_tipo_periodicidad ?? null;
+
+    return {
+      tipo: tipo === PERIODICIDAD_PAGO_UNICO_ID ? null : tipo,
+      dia:
+        tipo === PERIODICIDAD_DIA_FIJO_ID
+          ? (indicada?.dia_programado ?? null)
+          : null,
+    };
+  }
+
+  private getPeriodicidadPorParticipante(
+    detalles: DetalleTransaccion[],
+  ): Map<number, PeriodicidadInput> {
+    const periodicidades = new Map<number, PeriodicidadInput>();
+
+    for (const detalle of detalles) {
+      if (
+        detalle.id_tipo_periodicidad &&
+        !this.isDetalleAnulado(detalle) &&
+        !periodicidades.has(detalle.id_participante)
+      ) {
+        periodicidades.set(detalle.id_participante, {
+          id_tipo_periodicidad: detalle.id_tipo_periodicidad,
+          dia_programado: detalle.dia_programado,
+        });
+      }
+    }
+
+    return periodicidades;
+  }
+
+  /**
+   * Deja la misma periodicidad en todas las cuotas de cada persona. Si no se envia, se
+   * conserva la que tenia; null la limpia.
+   */
+  private async guardarPeriodicidad(
+    manager: EntityManager,
+    detalles: DetalleTransaccion[],
+    dto: CreateTransaccionDto | UpdateTransaccionDto,
+    titularParticipanteId: number,
+    anteriores = new Map<number, PeriodicidadInput>(),
+  ): Promise<void> {
+    const enviadas = new Map<number, PeriodicidadInput>(
+      (dto.participantes_detalle ?? []).map((detalle) => [
+        detalle.id_participante,
+        detalle,
+      ]),
+    );
+    enviadas.set(titularParticipanteId, {
+      id_tipo_periodicidad: dto.id_tipo_periodicidad_titular,
+      dia_programado: dto.dia_programado_titular,
+    });
+
+    const activos = detalles.filter(
+      (detalle) => !this.isDetalleAnulado(detalle),
+    );
+    const resueltas = new Map(
+      activos.map(({ id_participante: id }) => {
+        const enviada = enviadas.get(id);
+
+        return [
+          id,
+          this.resolvePeriodicidad(
+            activos.filter((detalle) => detalle.id_participante === id),
+            enviada?.id_tipo_periodicidad !== undefined
+              ? enviada
+              : anteriores.get(id),
+          ),
+        ];
+      }),
+    );
+    const modificados = activos.filter((detalle) => {
+      const { tipo, dia } = resueltas.get(detalle.id_participante)!;
+
+      if (
+        (detalle.id_tipo_periodicidad ?? null) === tipo &&
+        (detalle.dia_programado ?? null) === dia
+      ) {
+        return false;
+      }
+
+      detalle.id_tipo_periodicidad = tipo;
+      detalle.dia_programado = dia;
+      return true;
+    });
+
+    if (modificados.length > 0) {
+      await manager.save(DetalleTransaccion, modificados);
+    }
   }
 
   private summarizeDetallesByParticipante(

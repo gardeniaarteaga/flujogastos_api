@@ -3,6 +3,7 @@ import {
   ArrayMinSize,
   IsArray,
   IsBoolean,
+  IsIn,
   IsInt,
   IsNumber,
   IsOptional,
@@ -10,6 +11,7 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 
@@ -56,6 +58,18 @@ export class CreateDetalleTransaccionDto {
   @IsString()
   @MaxLength(75)
   nota?: string | null;
+
+  /** Catalogo tipo_periodicidad: 1 = dia fijo del mes, 2 = quincenal, 3 = fin de mes, 4 = pago unico. */
+  @IsOptional()
+  @IsIn([1, 2, 3, 4])
+  id_tipo_periodicidad?: number | null;
+
+  /** Obligatorio con dia fijo; en los demas tipos se ignora. */
+  @ValidateIf((dto) => dto.id_tipo_periodicidad === 1)
+  @IsInt()
+  @Min(1)
+  @Max(31)
+  dia_programado?: number | null;
 }
 
 
